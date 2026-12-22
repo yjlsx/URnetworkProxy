@@ -1,6 +1,5 @@
-FROM golang:1.27.3-bookworm AS build
+FROM golang:1.27.4-bookworm AS build
 
-ARG SOCKSPROXY_VERSION=1.1.6
 WORKDIR /src
 
 COPY go.mod go.sum ./
@@ -9,13 +8,42 @@ COPY . .
 
 RUN mkdir -p /out \
     && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/urnetd .
+
+# Build the SOCKS bridge from the official URnetwork source at a pinned
+# commit. The old image build downloaded a release asset from this repository,
+# but that asset no longer exists and made every rebuild fail. The official
+# module uses sibling-directory replacements, so fetch the complete pinned
+# source set into one workspace before compiling it.
+FROM golang:1.27.4-bookworm AS socks-build
+ARG PROXY_COMMIT=24c78d664a91bcaa2cb27e7e0158c5db0cc3ed04
+ARG CONNECT_COMMIT=1b423551f9dfdd0c84f4f64f4cc1d036d178f674
+ARG QUIC_GO_COMMIT=2f70da8f643aff2b97d892c5cc42319f6ae3b4c5
+ARG GLOG_COMMIT=6c0b43c96301719f5de7ab5b954b9c27935788c7
+ARG USERWIREGUARD_COMMIT=342f0aa665469b97e4e3373ff80b167920c015ce
+ARG GVISOR_COMMIT=0e19706f06fbe57278ddc24a88f07a7c3169a7a4
+WORKDIR /src/urnetwork
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl tar \
-    && curl -fsSL "https://github.com/jiema123/URnetworkProxy/releases/download/v${SOCKSPROXY_VERSION}/urnetd-linux-amd64.tar.gz" -o /tmp/upstream.tar.gz \
-    && mkdir -p /tmp/upstream \
-    && tar -xzf /tmp/upstream.tar.gz -C /tmp/upstream \
-    && install -m 0755 /tmp/upstream/socksproxy /out/socksproxy \
-    && rm -rf /var/lib/apt/lists/* /tmp/upstream /tmp/upstream.tar.gz
+    && rm -rf /var/lib/apt/lists/* \
+    && set -eux; \
+       for spec in \
+         "proxy:${PROXY_COMMIT}" \
+         "connect:${CONNECT_COMMIT}" \
+         "quic-go:${QUIC_GO_COMMIT}" \
+         "glog:${GLOG_COMMIT}" \
+         "userwireguard:${USERWIREGUARD_COMMIT}" \
+         "gvisor:${GVISOR_COMMIT}"; do \
+         name="${spec%%:*}"; sha="${spec#*:}"; \
+         curl -fsSL "https://github.com/urnetwork/${name}/archive/${sha}.tar.gz" -o "/tmp/${name}.tar.gz"; \
+         mkdir -p "/tmp/${name}"; \
+         tar -xzf "/tmp/${name}.tar.gz" --strip-components=1 -C "/tmp/${name}"; \
+         mv "/tmp/${name}" "/src/urnetwork/${name}"; \
+         rm -f "/tmp/${name}.tar.gz"; \
+       done
+WORKDIR /src/urnetwork/proxy
+RUN mkdir -p /out \
+    && GOEXPERIMENT=greenteagc CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+       go build -trimpath -ldflags="-s -w" -o /out/socksproxy ./socks
 
 FROM debian:bookworm-slim
 
@@ -25,7 +53,7 @@ RUN apt-get update \
     && useradd --system --uid 10001 --home-dir /data --create-home urnetd
 
 COPY --from=build --chown=10001:10001 /out/urnetd /usr/local/bin/urnetd
-COPY --from=build --chown=10001:10001 /out/socksproxy /usr/local/bin/socksproxy
+COPY --from=socks-build --chown=10001:10001 /out/socksproxy /usr/local/bin/socksproxy
 
 RUN chmod 0755 /usr/local/bin/urnetd /usr/local/bin/socksproxy
 USER 10001:10001
