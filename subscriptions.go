@@ -11,13 +11,32 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const maxSubscriptionCountries = 8
 
+const clientProbeIntervalSeconds = 24 * 60 * 60
+const maxSubscriptionNodes = 8
+
 type subscriptionNode struct {
 	Country string `json:"country"`
+	Slot    int    `json:"slot,omitempty"`
 	Port    int    `json:"port"`
+}
+
+func subscriptionNodeKey(n subscriptionNode) string {
+	if n.Slot <= 1 {
+		return n.Country
+	}
+	return fmt.Sprintf("%s\x00slot:%d", n.Country, n.Slot)
+}
+
+func subscriptionNodeLabel(n subscriptionNode) string {
+	if n.Slot <= 1 {
+		return n.Country
+	}
+	return fmt.Sprintf("%s-%d", n.Country, n.Slot)
 }
 
 type subscriptionManager struct {
@@ -42,7 +61,7 @@ func (s *Server) handleSubscriptionLinks(w http.ResponseWriter, r *http.Request)
 	var running []subscriptionNode
 	subscriptions.mu.Lock()
 	for _, n := range nodes {
-		if worker := subscriptions.workers[n.Country]; worker != nil {
+		if worker := subscriptions.workers[subscriptionNodeKey(n)]; worker != nil {
 			worker.mu.Lock()
 			active := worker.running && worker.ready && !worker.busy && !worker.retired
 			worker.mu.Unlock()
@@ -66,20 +85,20 @@ func (s *Server) handleSubscriptionLinks(w http.ResponseWriter, r *http.Request)
 					port = "443"
 				}
 				query := url.Values{"security": {"tls"}, "type": {"ws"}, "sni": {u.Hostname()}, "host": {u.Hostname()}, "path": {tunnelPath(n.Port)}}
-				uri = (&url.URL{Scheme: "trojan", User: url.User(tunnelPassword(n.Country)), Host: net.JoinHostPort(u.Hostname(), port), RawQuery: query.Encode(), Fragment: "URnetwork-" + n.Country}).String()
+				uri = (&url.URL{Scheme: "trojan", User: url.User(tunnelPassword(subscriptionNodeKey(n))), Host: net.JoinHostPort(u.Hostname(), port), RawQuery: query.Encode(), Fragment: "URnetwork-" + subscriptionNodeLabel(n)}).String()
 			}
 		} else {
 			host := nodeHostFrom(r.URL.Query().Get("host"))
 			qx, err = renderSubscription("qx", host, []subscriptionNode{n}, socksUser, socksPassword())
 			if err == nil {
-				uri = (&url.URL{Scheme: "socks5", User: url.UserPassword(socksUser, socksPassword()), Host: net.JoinHostPort(host, strconv.Itoa(n.Port)), Fragment: "URnetwork-" + n.Country}).String()
+				uri = (&url.URL{Scheme: "socks5", User: url.UserPassword(socksUser, socksPassword()), Host: net.JoinHostPort(host, strconv.Itoa(n.Port)), Fragment: "URnetwork-" + subscriptionNodeLabel(n)}).String()
 			}
 		}
 		if err != nil {
 			http.Error(w, "无法生成节点链接："+err.Error(), http.StatusBadRequest)
 			return
 		}
-		links = append(links, map[string]string{"country": n.Country, "uri": uri, "qx": strings.TrimSpace(qx)})
+		links = append(links, map[string]string{"country": n.Country, "label": subscriptionNodeLabel(n), "uri": uri, "qx": strings.TrimSpace(qx)})
 	}
 	json.NewEncoder(w).Encode(map[string]any{"nodes": links})
 }
@@ -87,19 +106,25 @@ func (s *Server) handleSubscriptionLinks(w http.ResponseWriter, r *http.Request)
 func subscriptionFile() string { return filepath.Join(filepath.Dir(confFile), "subscriptions.json") }
 
 func validateNodes(nodes []subscriptionNode) error {
-	if len(nodes) > maxSubscriptionCountries {
-		return fmt.Errorf("最多选择 %d 个国家", maxSubscriptionCountries)
+	if len(nodes) > maxSubscriptionNodes {
+		return fmt.Errorf("最多运行 %d 个节点", maxSubscriptionNodes)
 	}
-	countries, ports := map[string]bool{}, map[int]bool{}
+	keys, slots, ports := map[string]bool{}, map[string]bool{}, map[int]bool{}
 	for _, n := range nodes {
-		if n.Country == "" || strings.ContainsAny(n.Country, ",\r\n=") || len(n.Country) > 100 || countries[n.Country] {
-			return fmt.Errorf("国家名称为空、重复或包含不支持的字符")
+		slot := n.Slot
+		if slot == 0 {
+			slot = 1
+		}
+		key := subscriptionNodeKey(subscriptionNode{Country: n.Country, Slot: slot})
+		countrySlot := fmt.Sprintf("%s#%d", n.Country, slot)
+		if n.Country == "" || strings.ContainsAny(n.Country, ",\r\n=") || len(n.Country) > 100 || slot < 1 || slot > maxSubscriptionNodes || keys[key] || slots[countrySlot] {
+			return fmt.Errorf("国家名称为空、节点序号无效或包含不支持的字符")
 		}
 		_, panelPort, _ := net.SplitHostPort(listenAddr)
 		if n.Port < 1024 || n.Port > 65535 || n.Port == proxyPort || strconv.Itoa(n.Port) == panelPort || ports[n.Port] {
 			return fmt.Errorf("订阅端口必须在 1024–65535 内，且不能重复或占用主代理、面板端口")
 		}
-		countries[n.Country], ports[n.Port] = true, true
+		keys[key], slots[countrySlot], ports[n.Port] = true, true, true
 	}
 	return nil
 }
@@ -111,10 +136,12 @@ func allocateNodes(countries []string, old []subscriptionNode) ([]subscriptionNo
 	_, panelPort, _ := net.SplitHostPort(listenAddr)
 	p, _ := strconv.Atoi(panelPort)
 	used[p] = true
+	counts := make(map[string]int)
 	for _, c := range countries {
-		n := subscriptionNode{Country: c}
+		counts[c]++
+		n := subscriptionNode{Country: c, Slot: counts[c]}
 		for _, existing := range old {
-			if existing.Country == c {
+			if subscriptionNodeKey(existing) == subscriptionNodeKey(n) {
 				n.Port = existing.Port
 				used[n.Port] = true
 				break
@@ -207,14 +234,14 @@ func (m *subscriptionManager) reconcile(restart bool) {
 	nodes := m.snapshot()
 	wanted := make(map[string]int)
 	for _, n := range nodes {
-		wanted[n.Country] = n.Port
+		wanted[subscriptionNodeKey(n)] = n.Port
 	}
 	m.mu.Lock()
 	var retired []*Server
-	for c, w := range m.workers {
-		if restart || wanted[c] != w.port {
+	for key, w := range m.workers {
+		if restart || wanted[key] != w.port {
 			retired = append(retired, w)
-			delete(m.workers, c)
+			delete(m.workers, key)
 		}
 	}
 	m.mu.Unlock()
@@ -223,14 +250,15 @@ func (m *subscriptionManager) reconcile(restart bool) {
 	}
 	// Start sequentially to avoid an authentication burst against the upstream API.
 	for _, n := range nodes {
+		key := subscriptionNodeKey(n)
 		m.mu.Lock()
-		w := m.workers[n.Country]
+		w := m.workers[key]
 		fresh := w == nil
 		if fresh {
 			w = NewServer()
 			w.port = n.Port
 			w.isolated = true
-			m.workers[n.Country] = w
+			m.workers[key] = w
 		}
 		m.mu.Unlock()
 		w.mu.Lock()
@@ -238,6 +266,67 @@ func (m *subscriptionManager) reconcile(restart bool) {
 		w.mu.Unlock()
 		if fresh || !running {
 			w.Switch(n.Country)
+		}
+	}
+}
+
+// qualityLoop runs the optional low-frequency inspection without touching the
+// worker lifecycle. It probes one already-running entry at a time, so a daily
+// refresh cannot create an authentication burst or interrupt active traffic.
+func (m *subscriptionManager) qualityLoop() {
+	// Give reconcile a short head start, then perform one initial scan. The
+	// regular interval remains one day by default and can be shortened only
+	// through the explicit diagnostic environment variable.
+	initial := time.NewTimer(30 * time.Second)
+	defer initial.Stop()
+	select {
+	case <-initial.C:
+	}
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		return
+	}
+	m.runQualityCycle()
+	t := time.NewTicker(subscriptionProbeInterval())
+	defer t.Stop()
+	for range t.C {
+		m.mu.Lock()
+		closed = m.closed
+		m.mu.Unlock()
+		if closed {
+			return
+		}
+		m.runQualityCycle()
+	}
+}
+
+func (m *subscriptionManager) runQualityCycle() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	nodes := append([]subscriptionNode(nil), m.nodes...)
+	m.mu.Unlock()
+	for _, node := range nodes {
+		done, err := startSubscriptionProbe(node.Port, "quality")
+		if err != nil {
+			continue
+		}
+		select {
+		case <-done:
+		case <-time.After(50 * time.Second):
+			continue
+		}
+		done, err = startSubscriptionProbe(node.Port, "speed")
+		if err != nil {
+			continue
+		}
+		select {
+		case <-done:
+		case <-time.After(50 * time.Second):
 		}
 	}
 }
@@ -259,6 +348,22 @@ func validSubscriptionHost(host string) bool {
 	return net.ParseIP(host) != nil || isHostname(host)
 }
 
+// renderAutoSelectGroup adds an opt-in mihomo/Clash health-check group.
+// The subscription still contains only real, independently reachable country
+// workers; observed upstream IP history is never exported as a node.
+func renderAutoSelectGroup(b *strings.Builder, nodes []subscriptionNode, url string) {
+	b.WriteString("proxy-groups:\n  - name: URnetwork-自动优选\n    type: url-test\n")
+	fmt.Fprintf(b, "    url: %s\n    interval: %d\n    tolerance: 100\n    timeout: 6000\n    lazy: true\n    max-failed-times: 3\n    proxies:\n", yamlQuote(url), clientProbeIntervalSeconds)
+	for _, n := range nodes {
+		b.WriteString("      - " + yamlQuote("URnetwork-"+subscriptionNodeLabel(n)) + "\n")
+	}
+	b.WriteString("  - name: URnetwork\n    type: select\n    proxies:\n")
+	for _, n := range nodes {
+		b.WriteString("      - " + yamlQuote("URnetwork-"+subscriptionNodeLabel(n)) + "\n")
+	}
+	b.WriteString("      - URnetwork-自动优选\n")
+}
+
 func renderSubscription(format, host string, nodes []subscriptionNode, user, pass string) (string, error) {
 	if !validSubscriptionHost(host) {
 		return "", fmt.Errorf("节点地址无效")
@@ -272,21 +377,18 @@ func renderSubscription(format, host string, nodes []subscriptionNode, user, pas
 			return "", fmt.Errorf("Quantumult X 不支持当前凭据中的分隔符或首尾空格，请更换 SOCKS5 凭据")
 		}
 		for _, n := range nodes {
-			if strings.ContainsAny(n.Country, ",\r\n=") {
+			if strings.ContainsAny(subscriptionNodeLabel(n), ",\r\n=") {
 				return "", fmt.Errorf("国家名称包含不支持的字符")
 			}
-			fmt.Fprintf(&b, "socks5=%s, username=%s, password=%s, udp-relay=false, tag=URnetwork-%s\n", net.JoinHostPort(host, strconv.Itoa(n.Port)), user, pass, n.Country)
+			fmt.Fprintf(&b, "socks5=%s, username=%s, password=%s, udp-relay=false, tag=URnetwork-%s\n", net.JoinHostPort(host, strconv.Itoa(n.Port)), user, pass, subscriptionNodeLabel(n))
 		}
 		return b.String(), nil
 	}
 	b.WriteString("# URnetwork 多国家订阅\ndns:\n  proxy-server-nameserver: [223.5.5.5, 1.1.1.1]\nproxies:\n")
 	for _, n := range nodes {
-		fmt.Fprintf(&b, "  - name: %s\n    type: socks5\n    server: %s\n    port: %d\n    username: %s\n    password: %s\n    udp: false\n", yamlQuote("URnetwork-"+n.Country), yamlQuote(host), n.Port, yamlQuote(user), yamlQuote(pass))
+		fmt.Fprintf(&b, "  - name: %s\n    type: socks5\n    server: %s\n    port: %d\n    username: %s\n    password: %s\n    udp: false\n", yamlQuote("URnetwork-"+subscriptionNodeLabel(n)), yamlQuote(host), n.Port, yamlQuote(user), yamlQuote(pass))
 	}
-	b.WriteString("proxy-groups:\n  - name: URnetwork\n    type: select\n    proxies:\n")
-	for _, n := range nodes {
-		b.WriteString("      - " + yamlQuote("URnetwork-"+n.Country) + "\n")
-	}
+	renderAutoSelectGroup(&b, nodes, "https://www.gstatic.com/generate_204")
 	b.WriteString("rules:\n  - MATCH,URnetwork\n")
 	return b.String(), nil
 }
@@ -301,13 +403,45 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "POST" {
 		var body struct {
 			Countries []string `json:"countries"`
+			Nodes     []struct {
+				Country string `json:"country"`
+				Count   int    `json:"count"`
+			} `json:"nodes"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body); err != nil {
 			fail(400, err)
 			return
 		}
-		if len(body.Countries) > maxSubscriptionCountries {
-			fail(400, fmt.Errorf("最多选择 %d 个国家", maxSubscriptionCountries))
+		countries := body.Countries
+		if body.Nodes != nil {
+			countries = nil
+			seen := make(map[string]bool, len(body.Nodes))
+			for _, requested := range body.Nodes {
+				if seen[requested.Country] {
+					fail(400, fmt.Errorf("国家重复，请在同一行调整节点数量"))
+					return
+				}
+				seen[requested.Country] = true
+				if requested.Count < 1 || requested.Count > maxSubscriptionNodes || len(countries)+requested.Count > maxSubscriptionNodes {
+					fail(400, fmt.Errorf("每个国家至少 1 个节点，总数最多 %d 个", maxSubscriptionNodes))
+					return
+				}
+				for i := 0; i < requested.Count; i++ {
+					countries = append(countries, requested.Country)
+				}
+			}
+		} else {
+			seen := make(map[string]bool, len(countries))
+			for _, country := range countries {
+				if seen[country] {
+					fail(400, fmt.Errorf("国家重复"))
+					return
+				}
+				seen[country] = true
+			}
+		}
+		if len(countries) > maxSubscriptionNodes {
+			fail(400, fmt.Errorf("最多运行 %d 个节点", maxSubscriptionNodes))
 			return
 		}
 		// Known saved countries remain removable/editable when the upstream directory is offline.
@@ -315,12 +449,12 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 		for _, n := range subscriptions.snapshot() {
 			known[n.Country] = true
 		}
-		if len(body.Countries) > 0 {
+		if len(countries) > 0 {
 			regions, err := s.loadRegions(false)
 			for _, region := range regions {
 				known[region.Name] = true
 			}
-			for _, country := range body.Countries {
+			for _, country := range countries {
 				if !known[country] {
 					if err != nil {
 						fail(502, err)
@@ -331,7 +465,7 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if err := subscriptions.configure(body.Countries); err != nil {
+		if err := subscriptions.configure(countries); err != nil {
 			fail(400, err)
 			return
 		}
@@ -345,7 +479,9 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 	subscriptions.mu.Lock()
 	for _, n := range nodes {
 		state := map[string]any{"country": n.Country, "port": n.Port, "running": false, "ready": false, "busy": false, "error": "", "probeError": "", "exitIP": "", "exitVerifiedAt": nil, "latencyMs": int64(0), "exitHistory": []exitObservation{}}
-		if worker := subscriptions.workers[n.Country]; worker != nil {
+		state["slot"] = n.Slot
+		state["label"] = subscriptionNodeLabel(n)
+		if worker := subscriptions.workers[subscriptionNodeKey(n)]; worker != nil {
 			worker.mu.Lock()
 			state["running"] = worker.running
 			state["ready"] = worker.ready
@@ -360,8 +496,29 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 			state["exitHistory"] = append([]exitObservation(nil), worker.exitHistory...)
 			worker.mu.Unlock()
 		}
+		probe := nodeProbeStateFor(n.Port)
+		probe.mu.Lock()
+		state["quality"] = probe.Quality
+		if !probe.QualityAt.IsZero() {
+			state["qualityAt"] = probe.QualityAt
+		} else {
+			state["qualityAt"] = nil
+		}
+		state["qualityError"] = probe.QualityErr
+		state["qualityBusy"] = probe.QualityBusy
+		state["speedMbps"] = probe.SpeedMbps
+		if !probe.SpeedAt.IsZero() {
+			state["speedAt"] = probe.SpeedAt
+		} else {
+			state["speedAt"] = nil
+		}
+		state["speedError"] = probe.SpeedErr
+		state["speedBusy"] = probe.SpeedBusy
+		state["qualityRank"] = nodeProbeRank(state["running"].(bool), state["ready"].(bool), probe.Quality, probe.SpeedMbps, state["latencyMs"].(int64))
+		probe.mu.Unlock()
 		states = append(states, state)
 	}
 	subscriptions.mu.Unlock()
-	json.NewEncoder(w).Encode(map[string]any{"nodes": states, "nodeHost": nodeHostFrom(""), "bindHost": env("URNET_BIND_HOST", "0.0.0.0"), "maxCountries": maxSubscriptionCountries, "clashPath": "/sub/" + subToken() + ".yaml", "qxPath": "/sub/" + subToken() + ".conf"})
+	probeBusy := isNodeProbeRunning()
+	json.NewEncoder(w).Encode(map[string]any{"nodes": states, "nodeHost": nodeHostFrom(""), "bindHost": env("URNET_BIND_HOST", "0.0.0.0"), "maxCountries": maxSubscriptionCountries, "maxNodes": maxSubscriptionNodes, "probeBusy": probeBusy, "clashPath": "/sub/" + subToken() + ".yaml", "qxPath": "/sub/" + subToken() + ".conf"})
 }

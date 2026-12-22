@@ -94,7 +94,7 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	var country string
 	for _, node := range subscriptions.snapshot() {
 		if node.Port == port {
-			country = node.Country
+			country = subscriptionNodeKey(node)
 			break
 		}
 	}
@@ -158,18 +158,16 @@ func renderTunnelSubscription(format, base string, nodes []subscriptionNode) (st
 		b.WriteString("# URnetwork WebSocket TLS subscription\nproxies:\n")
 	}
 	for _, n := range nodes {
-		pass, path := tunnelPassword(n.Country), tunnelPath(n.Port)
+		pass, path := tunnelPassword(subscriptionNodeKey(n)), tunnelPath(n.Port)
+		label := subscriptionNodeLabel(n)
 		if format == "qx" {
-			fmt.Fprintf(&b, "trojan=%s, password=%s, obfs=wss, obfs-host=%s, obfs-uri=%s, tls-verification=true, fast-open=false, udp-relay=false, tag=URnetwork-%s\n", net.JoinHostPort(u.Hostname(), strconv.Itoa(port)), pass, u.Hostname(), path, n.Country)
+			fmt.Fprintf(&b, "trojan=%s, password=%s, obfs=wss, obfs-host=%s, obfs-uri=%s, tls-verification=true, fast-open=false, udp-relay=false, tag=URnetwork-%s\n", net.JoinHostPort(u.Hostname(), strconv.Itoa(port)), pass, u.Hostname(), path, label)
 		} else {
-			fmt.Fprintf(&b, "  - name: %s\n    type: trojan\n    server: %s\n    port: %d\n    password: %s\n    sni: %s\n    skip-cert-verify: false\n    udp: false\n    network: ws\n    ws-opts:\n      path: %s\n      headers:\n        Host: %s\n", yamlQuote("URnetwork-"+n.Country), yamlQuote(u.Hostname()), port, yamlQuote(pass), yamlQuote(u.Hostname()), yamlQuote(path), yamlQuote(u.Host))
+			fmt.Fprintf(&b, "  - name: %s\n    type: trojan\n    server: %s\n    port: %d\n    password: %s\n    sni: %s\n    skip-cert-verify: false\n    udp: false\n    network: ws\n    ws-opts:\n      path: %s\n      headers:\n        Host: %s\n", yamlQuote("URnetwork-"+label), yamlQuote(u.Hostname()), port, yamlQuote(pass), yamlQuote(u.Hostname()), yamlQuote(path), yamlQuote(u.Host))
 		}
 	}
 	if format != "qx" {
-		b.WriteString("proxy-groups:\n  - name: URnetwork\n    type: select\n    proxies:\n")
-		for _, n := range nodes {
-			b.WriteString("      - " + yamlQuote("URnetwork-"+n.Country) + "\n")
-		}
+		renderAutoSelectGroup(&b, nodes, "https://www.gstatic.com/generate_204")
 		b.WriteString("rules:\n  - MATCH,URnetwork\n")
 	}
 	return b.String(), nil

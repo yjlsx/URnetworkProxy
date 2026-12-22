@@ -26,19 +26,52 @@ func testSubscriptionConfig(t *testing.T) {
 }
 
 func TestAllocateCountriesStableAndValidated(t *testing.T) {
-	old := []subscriptionNode{{"Japan", 10000}, {"Germany", 10001}}
+	old := []subscriptionNode{{Country: "Japan", Port: 10000}, {Country: "Germany", Port: 10001}}
 	nodes, err := allocateNodes([]string{"Germany", "Singapore", "Japan"}, old)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []subscriptionNode{{"Germany", 10001}, {"Singapore", 10002}, {"Japan", 10000}}
+	want := []subscriptionNode{{Country: "Germany", Slot: 1, Port: 10001}, {Country: "Singapore", Slot: 1, Port: 10002}, {Country: "Japan", Slot: 1, Port: 10000}}
 	if !reflect.DeepEqual(nodes, want) {
 		t.Fatalf("got %#v want %#v", nodes, want)
 	}
-	for _, countries := range [][]string{{"Japan", "Japan"}, {"bad\nname"}, {""}, {"1", "2", "3", "4", "5", "6", "7", "8", "9"}} {
+	for _, countries := range [][]string{{"bad\nname"}, {""}, {"1", "2", "3", "4", "5", "6", "7", "8", "9"}} {
 		if _, err := allocateNodes(countries, nil); err == nil {
 			t.Fatalf("accepted %q", countries)
 		}
+	}
+}
+
+func TestAllocateMultipleSessionsForSameCountry(t *testing.T) {
+	first, err := allocateNodes([]string{"Japan", "Japan", "Germany"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []subscriptionNode{{Country: "Japan", Slot: 1, Port: 10000}, {Country: "Japan", Slot: 2, Port: 10001}, {Country: "Germany", Slot: 1, Port: 10002}}
+	if !reflect.DeepEqual(first, want) {
+		t.Fatalf("got %#v want %#v", first, want)
+	}
+	second, err := allocateNodes([]string{"Germany", "Japan", "Japan"}, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second[0].Port != 10002 || second[1].Port != 10000 || second[2].Port != 10001 {
+		t.Fatalf("reordering changed stable node ports: %#v", second)
+	}
+	clash, err := renderSubscription("clash", "example.com", first, "user", "pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(clash, "type: socks5") != 3 || !strings.Contains(clash, `name: "URnetwork-Japan-2"`) || !strings.Contains(clash, "port: 10001") {
+		t.Fatalf("multiple sessions were not exported as distinct real endpoints:\n%s", clash)
+	}
+	qx, err := renderSubscription("qx", "example.com", first, "user", "pass")
+	if err != nil || strings.Count(qx, "socks5=") != 3 || !strings.Contains(qx, "tag=URnetwork-Japan-2") {
+		t.Fatalf("Quantumult X did not get distinct session entries: %v\n%s", err, qx)
+	}
+	tunnel, err := renderTunnelSubscription("clash", "https://panel.example.com", first[:2])
+	if err != nil || strings.Count(tunnel, "type: trojan") != 2 || strings.Count(tunnel, "/proxy/ws/") != 2 || tunnelPassword(subscriptionNodeKey(first[0])) == tunnelPassword(subscriptionNodeKey(first[1])) {
+		t.Fatalf("same-country tunnel sessions are not independently exported: %v\n%s", err, tunnel)
 	}
 }
 
@@ -69,6 +102,20 @@ func TestSubscriptionsPersistAndRender(t *testing.T) {
 	if strings.Count(clash, "type: socks5") != 2 || !strings.Contains(clash, `password: "a\"b\nc"`) || !strings.Contains(clash, "port: 10001") {
 		t.Fatal(clash)
 	}
+	if !strings.Contains(clash, "name: URnetwork-自动优选") ||
+		!strings.Contains(clash, "type: url-test") ||
+		!strings.Contains(clash, "interval: 86400") ||
+		!strings.Contains(clash, "lazy: true") ||
+		!strings.Contains(clash, "timeout: 6000") ||
+		!strings.Contains(clash, "- URnetwork-自动优选") ||
+		!strings.Contains(clash, "- \"URnetwork-Japan\"") ||
+		!strings.Contains(clash, "- \"URnetwork-United States\"") ||
+		!strings.Contains(clash, "- MATCH,URnetwork") {
+		t.Fatalf("Clash subscription is missing safe auto-select or manual groups:\n%s", clash)
+	}
+	if strings.Contains(qx, "url-test") || strings.Contains(qx, "URnetwork-自动优选") {
+		t.Fatalf("Quantumult X output must remain its native node list:\n%s", qx)
+	}
 	if _, err := renderSubscription("qx", "example.com", m.snapshot(), "user", "bad,password"); err == nil {
 		t.Fatal("accepted QX injection")
 	}
@@ -86,10 +133,26 @@ func TestSubscriptionsPersistAndRender(t *testing.T) {
 	}
 }
 
+func TestRenderTunnelAutoSelectAndManualGroups(t *testing.T) {
+	nodes := []subscriptionNode{{Country: "Japan", Port: 10000}, {Country: "Germany", Port: 10001}}
+	clash, err := renderTunnelSubscription("clash", "https://panel.example.com", nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"type: trojan", "name: URnetwork-自动优选", "interval: 86400", "lazy: true", "- URnetwork-自动优选", "- MATCH,URnetwork"} {
+		if !strings.Contains(clash, want) {
+			t.Fatalf("tunnel subscription missing %q:\n%s", want, clash)
+		}
+	}
+	if strings.Count(clash, "type: trojan") != len(nodes) {
+		t.Fatalf("automatic selector must reference real configured nodes only:\n%s", clash)
+	}
+}
+
 func TestSubscriptionHTTPTokenAndFormats(t *testing.T) {
 	testSubscriptionConfig(t)
 	old := subscriptions
-	subscriptions = &subscriptionManager{nodes: []subscriptionNode{{"Japan", 10000}, {"Germany", 10001}}, workers: map[string]*Server{}}
+	subscriptions = &subscriptionManager{nodes: []subscriptionNode{{Country: "Japan", Port: 10000}, {Country: "Germany", Port: 10001}}, workers: map[string]*Server{}}
 	t.Cleanup(func() { subscriptions = old })
 	s := NewServer()
 	token := subToken()
@@ -124,6 +187,74 @@ func TestSubscriptionHTTPTokenAndFormats(t *testing.T) {
 	}
 	if checkSubToken(subToken()) {
 		t.Fatal("subscription enabled without password")
+	}
+}
+
+func TestSubscriptionsAPIAcceptsLegacyAndPerCountryCounts(t *testing.T) {
+	testSubscriptionConfig(t)
+	old := subscriptions
+	subscriptions = &subscriptionManager{workers: map[string]*Server{}}
+	t.Cleanup(func() { subscriptions = old })
+	s := NewServer()
+	s.regions = []Region{{Name: "Japan"}, {Name: "Germany"}}
+	s.regionsAt = time.Now()
+	subscriptions.closed = true
+	legacy := httptest.NewRecorder()
+	s.handleSubscriptions(legacy, httptest.NewRequest("POST", "/api/subscriptions", strings.NewReader(`{"countries":["Japan","Germany"]}`)))
+	if legacy.Code != 200 {
+		t.Fatalf("legacy request status %d: %s", legacy.Code, legacy.Body.String())
+	}
+	wantLegacy := []subscriptionNode{{Country: "Japan", Slot: 1, Port: 10000}, {Country: "Germany", Slot: 1, Port: 10001}}
+	if !reflect.DeepEqual(subscriptions.snapshot(), wantLegacy) {
+		t.Fatalf("legacy country config changed: %#v", subscriptions.snapshot())
+	}
+	modern := httptest.NewRecorder()
+	s.handleSubscriptions(modern, httptest.NewRequest("POST", "/api/subscriptions", strings.NewReader(`{"nodes":[{"country":"Japan","count":3},{"country":"Germany","count":1}]}`)))
+	if modern.Code != 200 {
+		t.Fatalf("multi-node request status %d: %s", modern.Code, modern.Body.String())
+	}
+	got := subscriptions.snapshot()
+	if len(got) != 4 || got[0].Slot != 1 || got[1].Slot != 2 || got[2].Slot != 3 || got[3].Country != "Germany" {
+		t.Fatalf("bad expanded config: %#v", got)
+	}
+	tooMany := httptest.NewRecorder()
+	s.handleSubscriptions(tooMany, httptest.NewRequest("POST", "/api/subscriptions", strings.NewReader(`{"nodes":[{"country":"Japan","count":8},{"country":"Germany","count":1}]}`)))
+	if tooMany.Code != 400 {
+		t.Fatalf("accepted more than the global node budget: %d %s", tooMany.Code, tooMany.Body.String())
+	}
+}
+
+func TestNodeProbeRankRequiresMeasuredReadyNode(t *testing.T) {
+	match := true
+	residential := true
+	q := nodeQuality{IP: "198.51.100.10", CountryMatch: &match, Residential: &residential, RiskScore: func() *int { v := 8; return &v }()}
+	if got := nodeProbeRank(true, true, nodeQuality{}, 0, 20); got != -1 {
+		t.Fatalf("unmeasured node got rank %d", got)
+	}
+	if got := nodeProbeRank(false, true, q, 100, 20); got != -1 {
+		t.Fatalf("stopped node got rank %d", got)
+	}
+	matchingRank := nodeProbeRank(true, true, q, 100, 20)
+	if matchingRank <= 0 {
+		t.Fatalf("measured ready node got rank %d", matchingRank)
+	}
+	bad := false
+	if nodeProbeRank(true, true, nodeQuality{IP: "198.51.100.11", CountryMatch: &bad}, 0, 20) >= matchingRank {
+		t.Fatalf("country mismatch outranked matching node")
+	}
+}
+
+func TestNodeProbeStateResetClearsOldMeasurements(t *testing.T) {
+	const port = 45678
+	resetNodeProbeState(port)
+	state := nodeProbeStateFor(port)
+	state.Quality = nodeQuality{IP: "198.51.100.12"}
+	state.QualityAt = time.Now()
+	state.SpeedMbps = 12.3
+	resetNodeProbeState(port)
+	state = nodeProbeStateFor(port)
+	if state.Quality.IP != "" || !state.QualityAt.IsZero() || state.SpeedMbps != 0 || !state.SpeedAt.IsZero() {
+		t.Fatalf("probe state survived reset: %#v", state)
 	}
 }
 
@@ -226,7 +357,7 @@ func TestSubscriptionStatusDoesNotLeakPassword(t *testing.T) {
 	worker.exitIP = "198.51.100.7"
 	worker.exitVerifiedAt = time.Date(2026, 11, 23, 8, 0, 0, 0, time.UTC)
 	subscriptions = &subscriptionManager{
-		nodes:   []subscriptionNode{{"Japan", 10000}},
+		nodes:   []subscriptionNode{{Country: "Japan", Port: 10000}},
 		workers: map[string]*Server{"Japan": worker},
 	}
 	t.Cleanup(func() { subscriptions = old })
@@ -257,7 +388,7 @@ func TestExportRunningNodeLinks(t *testing.T) {
 	unready := NewServer()
 	unready.running = true
 	subscriptions = &subscriptionManager{
-		nodes:   []subscriptionNode{{"Japan", 10000}, {"Germany", 10001}, {"Singapore", 10002}, {"France", 10003}},
+		nodes:   []subscriptionNode{{Country: "Japan", Port: 10000}, {Country: "Germany", Port: 10001}, {Country: "Singapore", Port: 10002}, {Country: "France", Port: 10003}},
 		workers: map[string]*Server{"Japan": active, "Germany": stopped, "Singapore": busy, "France": unready},
 	}
 	t.Cleanup(func() { subscriptions = old })

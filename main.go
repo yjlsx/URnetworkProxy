@@ -2,7 +2,7 @@
 //
 // 一个二进制 = HTTP API + 内嵌前端，只监听 127.0.0.1。
 // 它不管代理协议本身，只做四件事：
-//  1. 监管 socksproxy 子进程（一个地区一个进程，一个端口）
+//  1. 监管 socksproxy 子进程（每个订阅节点一个进程、一个独立端口）
 //  2. 切换地区（停旧起新，失败自动回滚）
 //  3. 探测真实出口 IP（自己实现 SOCKS5 握手，不引第三方库）
 //  4. 生成节点 URI / 二维码
@@ -716,6 +716,7 @@ func (s *Server) startLocked(country string) error {
 	s.exitHistory = nil
 	s.lastErr = ""
 	s.mu.Unlock()
+	resetNodeProbeState(port)
 
 	if !s.isolated {
 		saveCountry(country)
@@ -838,6 +839,9 @@ func (s *Server) stopLocked() {
 	if probeDone != nil {
 		close(probeDone)
 	}
+	// A stopped or replaced process must never keep quality data for the old
+	// session. The next process on this port starts with an unknown score.
+	resetNodeProbeState(s.proxyPort())
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
@@ -1803,6 +1807,7 @@ func serve() {
 		s.note("[urnetd] 订阅配置读取失败: " + err.Error())
 	}
 	go subscriptions.reconcile(false)
+	go subscriptions.qualityLoop()
 
 	go func() {
 		time.Sleep(300 * time.Millisecond)
@@ -1902,6 +1907,8 @@ func serve() {
 	mux.HandleFunc("/sub/", s.handleSub)
 	mux.HandleFunc("/proxy/ws/", s.handleTunnel)
 	mux.HandleFunc("/api/subscriptions", s.authWrap(s.handleSubscriptions))
+	mux.HandleFunc("/api/subscription-probe", s.authWrap(s.handleSubscriptionProbe))
+	mux.HandleFunc("/api/subscription-probe-status", s.authWrap(s.handleSubscriptionProbeStatus))
 	mux.HandleFunc("/api/subscription-links", s.authWrap(s.handleSubscriptionLinks))
 	mux.HandleFunc("/api/logs", s.authWrap(s.handleLogs))
 	mux.HandleFunc("/api/shutdown", s.authWrap(s.handleShutdown))
@@ -2032,9 +2039,10 @@ input::placeholder{color:var(--dim)}
 .ritem input{flex:0 0 auto;width:15px;height:15px;margin:0;accent-color:var(--accent)}
 .ritem i{width:6px;height:6px;border-radius:50%;background:var(--dim);flex:0 0 6px}
 .ritem.on i{background:var(--accent)}
-.ritem span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ritem label{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
 .ritem b{font-weight:400;color:var(--dim);font-size:11.5px}
 .ritem.on b{color:#8fb9f7}
+.ritem select{flex:0 0 auto;width:96px;padding:5px 7px;font-size:11px}
 .uri{font-family:ui-monospace,Menlo,monospace;font-size:11.5px;background:#1a1c20;
   border:1px solid var(--line);border-radius:10px;padding:10px 12px;word-break:break-all;color:#c9ccd2}
 #qr{display:block;width:166px;height:166px;background:#fff;border-radius:12px;padding:6px;margin:4px auto 8px}
@@ -2203,7 +2211,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
           <button class="btn p" id="sub-save">保存选择并启动</button>
           <span class="muted" id="sub-selection-count"></span>
         </div>
-        <p class="muted">点击下方地区可多选，所选国家将显示在订阅中，最多 8 个。每个国家对应一个可连接的逻辑节点和稳定本地端口；上游出口 IP 会自动变化。页面启动时立即探测，之后默认每天探测一次并记录最多 4 个近期样本，样本不是可分别连接的独立节点。修改后点击「保存选择并启动」。</p>
+        <p class="muted">选择国家后可设置每国运行 1–8 个独立 socksproxy 会话，总数最多 8 个。每个会话有独立端口并作为单独入口导出；URnetwork 上游仍可能给不同会话分配相同或变化的出口 IP。动态 IP 历史样本不算独立节点。修改后点击「保存选择并启动」。</p>
         <div class="rlist" id="regions"></div>
         <div id="region-error" class="err"></div>
       </div>
@@ -2211,6 +2219,8 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
         <div class="hd"><span>多国家订阅</span></div>
         <div class="row"><button class="btn" id="sub-reload">刷新状态</button></div>
         <p id="sub-status" class="muted" style="white-space:pre-wrap"></p>
+        <p class="muted">质量检测会经该节点查询出口国家和风险信息；测速只下载约 1 MB。检测不会重启节点。每次只运行一个检测，完成后刷新状态。</p>
+        <div id="sub-quality" class="muted" style="white-space:pre-wrap"></div>
         <div class="field"><label for="sub-transport">连接方式</label><select id="sub-transport"><option value="wss">HTTPS 隧道（Trojan WebSocket TLS，无需公网 IP）</option><option value="direct">SOCKS5 直连（需要客户端可达的节点端口）</option></select></div>
         <div id="sub-direct" class="field"><label for="sub-host">节点直连地址（服务器 IP 或直连域名，不带端口）</label><div class="row"><input id="sub-host" placeholder="服务器公网 IP / 仅 DNS 域名 / VPN 地址"><button class="btn" id="sub-save-host">保存节点地址</button></div></div>
         <div class="field"><label>订阅服务地址（填写手机和电脑能够访问的面板地址）</label><input id="sub-base" placeholder="https://panel.example.com"></div>
@@ -2224,7 +2234,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
           <textarea id="sub-node-copy" readonly hidden aria-label="待复制的节点链接" style="width:100%;min-height:100px"></textarea>
           <p id="sub-node-message" class="muted"></p>
         </div>
-        <p class="muted">Quantumult X：设置 → 节点 → 引用，添加上面的资源链接。每个国家导出的是一个逻辑节点；真实出口 IP 由 URnetwork 自动分配并可能变化，页面展示的是定期探测到的动态样本，不会为每个样本生成独立订阅节点。选择「最佳可用」时才会把出口选择交给 socksproxy 上游。隧道模式需要新版服务器，并允许同域名 /proxy/ws/ 路径的 WebSocket 转发。链接含访问令牌，请勿分享；修改面板密码会让旧链接及隧道凭据失效。SOCKS5 直连未加密。</p>
+        <p class="muted">Clash Verge 可选「URnetwork-自动优选」组：只在你手动切换到该组后，每天按客户端连接成功率和延迟巡检一次；主选择组默认保留各国手动入口。一个国家配置多个会启动独立 socksproxy 会话并使用不同端口，但上游分配的出口 IP 可能重复或变化。Quantumult X：设置 → 节点 → 引用，添加上面的原生节点资源。隧道模式要求允许 /proxy/ws/ 路径的 WebSocket 转发。链接包含凭据，请勿分享；SOCKS5 直连未加密。</p>
         <div id="sub-error" class="err"></div>
       </div>
     </section>
@@ -2324,7 +2334,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
 </div>
 <script>
 var S=null, HOST='', REG=[], lastNodeKey='';
-var SUB=null, subSelected=[], subDirty=false, subHostDirty=false;
+var SUB=null, subSelected=[], subCounts={}, subDirty=false, subHostDirty=false;
 var exitDisplayCount=3;
 try{var storedExitCount=parseInt(localStorage.getItem('urnetdExitCount'),10);if(storedExitCount>=1&&storedExitCount<=4)exitDisplayCount=storedExitCount}catch(e){}
 function rankedExits(list){
@@ -2379,11 +2389,13 @@ function updateSubLinks(){
 async function loadSubscriptions(){
   try{
     SUB=await get('/api/subscriptions');if(SUB.error) throw new Error(SUB.error);
-    if(!subDirty){subSelected=SUB.nodes.map(function(n){return n.country})}
+    if(!subDirty){subCounts={};SUB.nodes.forEach(function(n){subCounts[n.country]=(subCounts[n.country]||0)+1});subSelected=Object.keys(subCounts)}
     paintRegions();
     if(!$('sub-base').value) $('sub-base').value=location.origin;
     if(!subHostDirty) $('sub-host').value=SUB.nodeHost||'';
-    setText('sub-status',SUB.nodes.map(function(n){var hist=n.exitHistory||[],at=n.exitVerifiedAt?new Date(n.exitVerifiedAt).toLocaleTimeString():'';return n.country+' · 端口 '+n.port+' · '+(n.busy?'切换中':!n.running?'未运行':!n.ready?'SOCKS 尚未就绪':n.probeError?'出口探测失败':n.exitIP?'出口已验证':'等待出口验证')+(n.exitIP?' · '+(n.probeError?'上次验证 ':'出口 ')+n.exitIP+(at?' · '+at:''):'')+(hist.length?' · 动态样本（按最近探测延迟排序） '+exitSummary(hist):'')+(n.latencyMs?' · 最近探测 '+n.latencyMs+' ms':'')+(n.error?' · '+n.error:'')+(n.probeError?' · '+n.probeError:'')}).join('\n')||'尚未选择订阅国家');
+    setText('sub-status',SUB.nodes.map(function(n){var hist=n.exitHistory||[],at=n.exitVerifiedAt?new Date(n.exitVerifiedAt).toLocaleTimeString():'';return (n.label||n.country)+' · 端口 '+n.port+' · '+(n.busy?'切换中':!n.running?'未运行':!n.ready?'SOCKS 尚未就绪':n.probeError?'出口探测失败':n.exitIP?'出口已验证':'等待出口验证')+(n.exitIP?' · '+(n.probeError?'上次验证 ':'出口 ')+n.exitIP+(at?' · '+at:''):'')+(hist.length?' · 动态样本（按最近探测延迟排序） '+exitSummary(hist):'')+(n.latencyMs?' · 最近探测 '+n.latencyMs+' ms':'')+(n.error?' · '+n.error:'')+(n.probeError?' · '+n.probeError:'')}).join('\n')||'尚未选择订阅国家');
+     var qualityNodes=SUB.nodes.slice().sort(function(a,b){var ar=typeof a.qualityRank==='number'?a.qualityRank:-1,br=typeof b.qualityRank==='number'?b.qualityRank:-1;return br-ar||Number(a.port)-Number(b.port)});
+     setHTML('sub-quality',qualityNodes.map(function(n){var q=n.quality||{},match=q.countryMatch===true?'国家匹配':q.countryMatch===false?'国家不匹配':'国家未核验',risk=q.riskScore!=null?'风险分 '+q.riskScore:'风险未知',res=q.residential===true?'住宅属性':q.residential===false?'非住宅属性':'住宅属性未知',qat=n.qualityAt?' · 检测 '+new Date(n.qualityAt).toLocaleString():'';return '<div style="margin:6px 0">'+esc(n.label||n.country)+' · 排名 '+(typeof n.qualityRank==='number'&&n.qualityRank>=0?n.qualityRank:'未评分')+'：'+esc(n.qualityBusy?'质量检测中…':n.qualityError?'质量检测失败：'+n.qualityError:(q.ip?'出口 '+q.ip+' · '+(q.country||'未知国家')+' · '+match+' · '+risk+' · '+res+qat:'未做质量检测'))+'；'+esc(n.speedBusy?'测速中…':n.speedError?'测速失败：'+n.speedError:(n.speedMbps?'测速 '+n.speedMbps+' Mbps'+(n.speedAt?' · '+new Date(n.speedAt).toLocaleString():''):'未测速'))+' <button class="btn" data-probe="quality" data-port="'+esc(n.port)+'">质量检测</button> <button class="btn" data-probe="speed" data-port="'+esc(n.port)+'">测速</button></div>'}).join('')||'尚未选择订阅国家');
     updateSubLinks();
   }catch(e){setText('sub-error',e.message)}
 }
@@ -2514,15 +2526,16 @@ function paintRegions(){
     var r=regions[i];
     if(q && r.name.toLowerCase().indexOf(q)<0) continue;
     var selected=subSelected.indexOf(r.name)>=0;
-    html+='<label class="ritem'+(selected?' on':'')+'"><input type="checkbox" data-country="'+esc(r.name)+'" '+(selected?'checked':'')+'><span>'+esc(r.name)+'</span><b>'+esc(r.count)+'</b></label>';
+    html+='<div class="ritem'+(selected?' on':'')+'"><input id="region-'+i+'" type="checkbox" data-country="'+esc(r.name)+'" '+(selected?'checked':'')+'><label for="region-'+i+'">'+esc(r.name)+'</label><b>'+esc(r.count)+'</b>'+(selected?'<select data-count-country="'+esc(r.name)+'" aria-label="'+esc(r.name)+' 节点数">'+[1,2,3,4,5,6,7,8].map(function(n){return '<option value="'+n+'" '+((subCounts[r.name]||1)===n?'selected':'')+'>'+n+' 个节点</option>'}).join('')+'</select>':'')+'</div>';
   }
   html=html||'<div class="muted" style="padding:10px">没有匹配的地区</div>';
   if(box.dataset.rendered!==html){
-    var active=document.activeElement,country=box.contains(active)?active.getAttribute('data-country'):null;
+    var active=document.activeElement,country=box.contains(active)?active.getAttribute('data-country'):null,countCountry=box.contains(active)?active.getAttribute('data-count-country'):null;
     box.innerHTML=html;box.dataset.rendered=html;
     if(country) Array.from(box.querySelectorAll('input[data-country]')).some(function(input){if(input.getAttribute('data-country')===country){input.focus({preventScroll:true});return true}return false});
+    else if(countCountry) Array.from(box.querySelectorAll('select[data-count-country]')).some(function(select){if(select.getAttribute('data-count-country')===countCountry){select.focus({preventScroll:true});return true}return false});
   }
-  setText('sub-selection-count','已选 '+subSelected.length+' / 8'+(subDirty?' · 未保存':''));
+  var total=subSelected.reduce(function(sum,c){return sum+(subCounts[c]||1)},0);setText('sub-selection-count','已选 '+subSelected.length+' 个国家 · '+total+' / '+((SUB&&SUB.maxNodes)||8)+' 个节点'+(subDirty?' · 未保存':''));
 }
 
 async function loadRegions(force){
@@ -2604,11 +2617,17 @@ on('sub-save-host','click',async function(){
 });
 on('sub-base','input',function(){clearSubNodeLinks();updateSubLinks()});
 on('sub-reload','click',loadSubscriptions);
+on('sub-quality','click',async function(e){
+  var b=e.target.closest('button[data-probe]'); if(!b) return;
+  b.disabled=true; setText('sub-error','');
+  try { var r=await post('/api/subscription-probe',{port:Number(b.getAttribute('data-port')),kind:b.getAttribute('data-probe')}); if(r.error) throw new Error(r.error); setText('sub-error','检测已开始，完成后会显示结果'); }
+  catch(err){setText('sub-error',err.message)} finally {setTimeout(function(){b.disabled=false},1200)}
+});
 on('sub-save','click',async function(){
   clearSubNodeLinks();
-  var saved=subSelected.slice();
+  var saved=subSelected.map(function(country){return {country:country,count:subCounts[country]||1}});
   this.disabled=true;setText('sub-error','');
-  try{var r=await post('/api/subscriptions',{countries:saved});if(r.error) throw new Error(r.error);subDirty=JSON.stringify(subSelected)!==JSON.stringify(saved);await loadSubscriptions()}
+  try{var r=await post('/api/subscriptions',{nodes:saved});if(r.error) throw new Error(r.error);subDirty=false;await loadSubscriptions()}
   catch(e){setText('sub-error',e.message)}finally{this.disabled=false}
 });
 async function copySubscription(format){
@@ -2638,9 +2657,22 @@ setInterval(function(){if($('view-regions').classList.contains('on')) loadSubscr
 on('regions','change',function(e){
   var input=e.target;if(!input.matches('input[data-country]')) return;
   var country=input.getAttribute('data-country'),i=subSelected.indexOf(country);
-  if(input.checked&&i<0){if(subSelected.length>=8){input.checked=false;setText('sub-error','最多选择 8 个国家');return}subSelected.push(country)}
-  else if(!input.checked&&i>=0) subSelected.splice(i,1);
+  if(input.checked&&i<0){
+    var maxCountries=(SUB&&SUB.maxCountries)||8,maxNodes=(SUB&&SUB.maxNodes)||8;
+    var currentTotal=subSelected.reduce(function(sum,c){return sum+(subCounts[c]||1)},0);
+    if(subSelected.length>=maxCountries){input.checked=false;setText('sub-error','选择的国家太多');return}
+    if(currentTotal+1>maxNodes){input.checked=false;setText('sub-error','每国节点总数不能超过 '+maxNodes);return}
+    subSelected.push(country);subCounts[country]=subCounts[country]||1
+  }
+  else if(!input.checked&&i>=0){subSelected.splice(i,1);delete subCounts[country]}
   subDirty=true;clearSubNodeLinks();paintRegions();
+});
+on('regions','change',function(e){
+  var select=e.target;if(!select.matches('select[data-count-country]')) return;
+  var country=select.getAttribute('data-count-country'),count=parseInt(select.value,10);
+  var other=subSelected.reduce(function(sum,c){return sum+(c===country?0:(subCounts[c]||1))},0);
+  if(other+count>((SUB&&SUB.maxNodes)||8)){setText('sub-error','每国节点总数不能超过 '+((SUB&&SUB.maxNodes)||8));select.value=String(subCounts[country]||1);return}
+  subCounts[country]=count;subDirty=true;clearSubNodeLinks();paintRegions();
 });
 on('quick','click',function(e){
   var b=e.target.closest('button');

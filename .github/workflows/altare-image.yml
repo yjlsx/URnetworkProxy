@@ -41,7 +41,6 @@ jobs:
         with:
           images: ghcr.io/yjlsx/urnetworkproxy-altare
           tags: |
-            type=raw,value=latest
             type=sha,format=long
 
       - name: Build and publish linux/amd64 image

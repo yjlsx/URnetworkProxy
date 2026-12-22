@@ -80,7 +80,7 @@ func tunnelTestServer(t *testing.T) *httptest.Server {
 		}
 	}()
 	old := subscriptions
-	subscriptions = &subscriptionManager{nodes: []subscriptionNode{{"Japan", ln.Addr().(*net.TCPAddr).Port}}}
+	subscriptions = &subscriptionManager{nodes: []subscriptionNode{{Country: "Japan", Port: ln.Addr().(*net.TCPAddr).Port}}}
 	t.Cleanup(func() { subscriptions = old })
 	server := httptest.NewTLSServer(http.HandlerFunc(NewServer().handleTunnel))
 	t.Cleanup(server.Close)
@@ -124,7 +124,7 @@ func TestTunnelWebSocketForwardingAndAuthentication(t *testing.T) {
 
 func TestTunnelSubscriptionFormats(t *testing.T) {
 	testSubscriptionConfig(t)
-	nodes := []subscriptionNode{{"Japan", 10000}, {"Germany", 10001}}
+	nodes := []subscriptionNode{{Country: "Japan", Port: 10000}, {Country: "Germany", Port: 10001}}
 	for _, format := range []string{"qx", "clash"} {
 		body, err := renderTunnelSubscription(format, "https://panel.example.com", nodes)
 		if err != nil || !strings.Contains(body, "/proxy/ws/10001") || !strings.Contains(body, tunnelPassword("Germany")) {
