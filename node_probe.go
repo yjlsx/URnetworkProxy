@@ -130,6 +130,9 @@ func findSubscriptionProbeTarget(port int, kind string) (*subscriptionProbeTarge
 		if node.Port == port {
 			country = node.Country
 			worker = subscriptions.workers[subscriptionNodeKey(node)]
+			if worker != nil && worker.accountID != node.AccountID {
+				worker = nil
+			}
 			break
 		}
 	}

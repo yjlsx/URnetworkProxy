@@ -65,6 +65,8 @@ func checkPassword(pw string, c savedConf) bool {
 
 // setPassword 生成新盐并写盘，同时让旧会话全部失效
 func setPassword(pw string) error {
+	confMu.Lock()
+	defer confMu.Unlock()
 	c := loadConf()
 	c.Salt = newSalt()
 	c.PassHash = hashPassword(pw, c.Salt)
@@ -244,6 +246,8 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 // 其余情况不生成随机密码——因为 .app 由 LaunchServices 启动，stdout 看不到，
 // 随机密码等于把人锁在门外。改成首次访问时由用户自己在 /setup 里设。
 func ensurePassword() bool {
+	confMu.Lock()
+	defer confMu.Unlock()
 	c := loadConf()
 	if c.PassHash != "" {
 		return false

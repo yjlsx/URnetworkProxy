@@ -159,7 +159,7 @@ app 没有 Apple 开发者签名（notarize），第一次打开会被 Gatekeepe
 3. 第一次打开会让你设一个面板密码（自己定，至少 6 位）——这个密码只管
    本机控制台，跟 URnetwork 账号无关；忘了可以在终端执行：
      /Applications/URnetwork\ Console.app/Contents/MacOS/urnetd set-password 新密码
-4. 把授权码粘到面板「换凭据」里点登录；然后选地区，用 Shadowrocket
+4. 把授权码粘到面板「账号」页添加账号或更新凭据；然后选地区，用 Shadowrocket
    扫码或点「导入 Shadowrocket」
 
 如果你机器上已经登录过 URnetwork.app，也可以直接沿用它的凭据文件
@@ -191,7 +191,7 @@ app 没有 Apple 开发者签名（notarize），第一次打开会被 Gatekeepe
 --------
 - 服务只监听 127.0.0.1，局域网内其他设备访问不到
 - 凭据 30 天过期，届时打开一次 URnetwork.app 刷新即可
-- 也可以手动换凭据：面板「更新凭据」输入框粘贴，或
+- 也可以手动换凭据：面板「账号」页选择「更新凭据」，或
   urnetd token import <文件>；随时用 urnetd token 看剩余天数
 - 别让 URnetwork.app 的 VPN 与本代理同时连着，会触发平台限流
 NOTE

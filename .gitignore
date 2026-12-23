@@ -16,6 +16,9 @@ urnetd.json
 *.bak
 *.json.tmp
 .auth_state
+auth_state
+/accounts/
+.urnetd-*
 /subscriptions.json
 /subscriptions.json.tmp
 

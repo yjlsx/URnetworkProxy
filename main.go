@@ -123,11 +123,8 @@ func defaultBinPath() string {
 	return names[0]
 }
 
-// authStateBroken 非空表示凭据文件读不了，这时不要拉 socksproxy（它会在内核里卡死）
-var authStateBroken string
-
 // appVersion 打在 release notes 和 banner 里，方便确认对方跑的是哪个版本
-const appVersion = "1.1.7"
+const appVersion = "1.2.0"
 
 var (
 	binPath    = env("URNET_BIN", defaultBinPath())
@@ -192,10 +189,12 @@ type Region struct {
 }
 
 type Server struct {
-	opMu     sync.Mutex // 串行化 start/stop/switch
-	port     int        // 0 means the legacy single-country port
-	isolated bool       // subscription workers must not overwrite the primary country
-	retired  bool
+	opMu       sync.Mutex // 串行化 start/stop/switch
+	port       int        // 0 means the legacy single-country port
+	isolated   bool       // subscription workers must not overwrite the primary country
+	retired    bool
+	accountID  string   // empty is the legacy account; immutable on subscription workers
+	credential [32]byte // revision actually loaded by the running process
 
 	mu             sync.Mutex
 	cmd            *exec.Cmd
@@ -225,6 +224,7 @@ type Server struct {
 	rMu       sync.Mutex
 	regions   []Region
 	regionsAt time.Time
+	regionsID string
 }
 
 type exitObservation struct {
@@ -261,11 +261,14 @@ func (s *Server) proxyPort() int {
 }
 
 type savedConf struct {
-	Country    string `json:"country,omitempty"`
-	Salt       string `json:"salt,omitempty"`
-	PassHash   string `json:"passHash,omitempty"`
-	PublicHost string `json:"publicHost,omitempty"`
-	SocksPass  string `json:"socksPass,omitempty"`
+	Accounts       []accountProfile `json:"accounts,omitempty"`
+	PrimaryAccount string           `json:"primaryAccount,omitempty"`
+	DefaultName    string           `json:"defaultName,omitempty"`
+	Country        string           `json:"country,omitempty"`
+	Salt           string           `json:"salt,omitempty"`
+	PassHash       string           `json:"passHash,omitempty"`
+	PublicHost     string           `json:"publicHost,omitempty"`
+	SocksPass      string           `json:"socksPass,omitempty"`
 	// 可选：记住账号密码用于自动续期（明文，文件 0600）
 	UserAuth string `json:"userAuth,omitempty"`
 	Password string `json:"password,omitempty"`
@@ -286,6 +289,8 @@ func socksPassword() string {
 		return v
 	}
 	socksPassOnce.Do(func() {
+		confMu.Lock()
+		defer confMu.Unlock()
 		c := loadConf()
 		if c.SocksPass != "" {
 			socksPassVal = c.SocksPass
@@ -300,6 +305,17 @@ func socksPassword() string {
 		socksPassVal = c.SocksPass
 	})
 	return socksPassVal
+}
+
+// Serialize read-modify-write so unrelated edits never drop account changes.
+var confMu sync.Mutex
+
+func updateConf(edit func(*savedConf)) error {
+	confMu.Lock()
+	defer confMu.Unlock()
+	c := loadConf()
+	edit(&c)
+	return saveConf(c)
 }
 
 func loadConf() savedConf {
@@ -325,7 +341,23 @@ func loadConf() savedConf {
 	return c
 }
 
+// Refuse to overwrite a damaged file, including during background updates.
+func checkConfFile() error {
+	raw, err := os.ReadFile(confFile)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	var current *savedConf
+	if err != nil || json.Unmarshal(raw, &current) != nil || current == nil {
+		return errors.New("原配置无法读取，已阻止覆盖，请检查 urnetd.json")
+	}
+	return nil
+}
+
 func saveConf(c savedConf) error {
+	if err := checkConfFile(); err != nil {
+		return err
+	}
 	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
@@ -334,10 +366,7 @@ func saveConf(c savedConf) error {
 		return err
 	}
 	// 含口令哈希，只给属主读写
-	if err := os.WriteFile(confFile, b, 0o600); err != nil {
-		return err
-	}
-	return os.Chmod(confFile, 0o600)
+	return writePrivateFile(confFile, b)
 }
 
 // 出口选择里「让网络挑最好的」用这个哨兵值存盘；展示时翻成中文
@@ -355,8 +384,11 @@ func countryLabel(c string) string {
 
 // 老的 socksproxy 没有 --best-available，探测一次缓存结果
 var bestProbeDone, bestProbeOK bool
+var bestProbeMu sync.Mutex
 
 func supportsBestAvailable() bool {
+	bestProbeMu.Lock()
+	defer bestProbeMu.Unlock()
 	if bestProbeDone {
 		return bestProbeOK
 	}
@@ -381,9 +413,7 @@ func loadCountry() string {
 
 // saveCountry 必须是读-改-写：早先直接覆盖整个结构体会把口令字段冲掉
 func saveCountry(country string) {
-	c := loadConf()
-	c.Country = country
-	saveConf(c)
+	_ = updateConf(func(c *savedConf) { c.Country = country })
 }
 
 // ---------- 端口与地址工具 ----------
@@ -468,13 +498,13 @@ func lanAddrs() (primary string, all []string) {
 
 // ---------- JWT ----------
 
-func jwtDaysLeft() int {
-	tok, err := readByJwt(authState)
+func jwtDaysLeft(path string) int {
+	tok, err := readByJwt(path)
 	if err != nil {
 		return -1
 	}
 	info, err := decodeJwt(tok)
-	if err != nil {
+	if err != nil || info.Expired {
 		return -1
 	}
 	return info.DaysLeft
@@ -632,24 +662,23 @@ func (s *Server) startLocked(country string) error {
 	if _, err := os.Stat(binPath); err != nil {
 		return fmt.Errorf("找不到 socksproxy: %s%s\n把 socksproxy 放到 urnetd 旁边（同一目录），或用 URNET_BIN 指定", binPath, binSearchHint())
 	}
-	if authStateBroken != "" {
-		return fmt.Errorf("凭据文件读不了（%s）。\n"+
-			"macOS 不让读另一个 App 容器里的文件，代理没法启动。解决办法：\n"+
-			"  1) Finder 里按 Cmd+Shift+G，打开 %s\n"+
-			"     把 .auth_state 复制到 %s\n"+
-			"  2) 或者给 URnetwork Console 开「完全磁盘访问」后重启 App\n"+
-			"  3) 也可以在面板「节点 → 换凭据」用一次性授权码登录",
-			authStateBroken, filepath.Dir(authState), filepath.Join(filepath.Dir(confFile), "auth_state"))
+	id := s.accountID
+	path := accountPath(id)
+	if id != "" {
+		if _, ok := loadConf().account(id); !ok {
+			return errors.New("绑定账号不存在，请重新选择账号")
+		}
 	}
-	if _, err := os.Stat(authState); err != nil {
-		return fmt.Errorf("找不到 auth_state: %s\n%s", authState, authStateHint())
+	if _, err := os.Stat(path); err != nil {
+		return errors.New("账号凭据不可用，请到「账号」页重新登录")
 	}
 	if portBusy(port) {
 		return fmt.Errorf("端口 %d 被占用，请修改端口或停止占用程序", port)
 	}
 
+	revision := credentialRevision(path)
 	args := []string{
-		"--auth-state", authState,
+		"--auth-state", path,
 		"--addr", net.JoinHostPort(env("URNET_BIND_HOST", "0.0.0.0"), strconv.Itoa(port)),
 		"--socks-user", socksUser,
 		"--socks-password", socksPassword(),
@@ -695,15 +724,16 @@ func (s *Server) startLocked(country string) error {
 			"最常见的原因是 macOS 不让读 URnetwork App 的凭据文件（跨 App 容器权限，open 会一直卡住）。\n" +
 			"解决办法（选一个）：\n" +
 			"  1) 把下面这个文件复制到 " + filepath.Join(filepath.Dir(confFile), "auth_state") + "，再重启 App：\n" +
-			"     " + authState + "\n" +
+			"     " + path + "\n" +
 			"  2) 系统设置 → 隐私与安全性 → 完全磁盘访问，把 URnetwork Console 加进去并勾选\n" +
-			"  3) 面板「节点 → 换凭据」里用一次性授权码登录" + s.tailLog(8))
+			"  3) 面板「账号」里用一次性授权码登录" + s.tailLog(8))
 	}
 
 	done := make(chan struct{})
 	probeDone := make(chan struct{})
 	s.mu.Lock()
 	s.cmd = cmd
+	s.credential = revision
 	s.done = done
 	s.probeDone = probeDone
 	s.pid = cmd.Process.Pid
@@ -714,6 +744,7 @@ func (s *Server) startLocked(country string) error {
 	s.exitIP, s.exitCity, s.exitCC, s.latency = "", "", "", 0
 	s.exitVerifiedAt = time.Time{}
 	s.exitHistory = nil
+	s.probeErr = ""
 	s.lastErr = ""
 	s.mu.Unlock()
 	resetNodeProbeState(port)
@@ -914,32 +945,46 @@ func (s *Server) switchLocked(country string) {
 // ---------- 地区列表 ----------
 
 func (s *Server) loadRegions(force bool) ([]Region, error) {
+	s.mu.Lock()
+	id := s.accountID
+	s.mu.Unlock()
+	// On first setup the legacy account can be empty. A valid secondary
+	// account may still supply the directory for subscription-only usage.
+	if _, err := os.Stat(accountPath(id)); err != nil || jwtDaysLeft(accountPath(id)) < 0 {
+		c := loadConf()
+		for _, a := range c.profiles() {
+			if usableAccount(c, a.ID) == nil {
+				id = a.ID
+				break
+			}
+		}
+	}
+
 	s.rMu.Lock()
-	if !force && time.Since(s.regionsAt) < 10*time.Minute && len(s.regions) > 0 {
+	if !force && id == s.regionsID && time.Since(s.regionsAt) < 10*time.Minute && len(s.regions) > 0 {
 		out := s.regions
 		s.rMu.Unlock()
 		return out, nil
 	}
 	s.rMu.Unlock()
 
-	b, err := os.ReadFile(authState)
+	tok, err := readByJwt(accountPath(id))
 	if err != nil {
-		return nil, fmt.Errorf("读 auth_state 失败: %w", err)
+		return nil, errors.New("请先到「账号」页登录 URnetwork")
 	}
-	var st struct {
-		ByJwt string `json:"by_jwt"`
+	req, err := http.NewRequest("GET", apiBaseURL()+"/network/provider-locations", nil)
+	if err != nil {
+		return nil, err
 	}
-	if json.Unmarshal(b, &st) != nil || st.ByJwt == "" {
-		return nil, errors.New("auth_state 里没有 by_jwt")
-	}
-
-	req, _ := http.NewRequest("GET", "https://api.bringyour.com/network/provider-locations", nil)
-	req.Header.Set("Authorization", "Bearer "+st.ByJwt)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	resp, err := (&http.Client{Timeout: 25 * time.Second}).Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("地区列表获取失败（HTTP %d），请检查账号授权", resp.StatusCode)
+	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 
 	var payload struct {
@@ -961,6 +1006,7 @@ func (s *Server) loadRegions(force bool) ([]Region, error) {
 	sort.Slice(out, func(i, j int) bool { return out[i].Count > out[j].Count })
 
 	s.rMu.Lock()
+	s.regionsID = id
 	s.regions = out
 	s.regionsAt = time.Now()
 	s.rMu.Unlock()
@@ -993,12 +1039,16 @@ func (s *Server) nodeURI(host string) string {
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	primary, addrs := lanAddrs()
+	c := loadConf()
 	s.mu.Lock()
 	state := map[string]any{
 		"country":       countryLabel(s.country),
 		"best":          isBestPick(s.country),
 		"bestSupported": supportsBestAvailable(),
-		"authState":     authState,
+		"authState":     accountPath(s.accountID),
+		"accountId":     s.accountID,
+		"accountName":   c.accountName(s.accountID),
+		"version":       appVersion,
 		"authLocal":     filepath.Join(filepath.Dir(confFile), "auth_state"),
 		"running":       s.running,
 		"ready":         s.ready,
@@ -1014,10 +1064,10 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		"probeErr":      s.probeErr,
 		"primary":       primary,
 		"addrs":         addrs,
-		"jwtDays":       jwtDaysLeft(),
+		"jwtDays":       jwtDaysLeft(accountPath(s.accountID)),
 		"canPush":       supportsAppImport(),
 		"platform":      platformName(),
-		"publicHost":    loadConf().PublicHost,
+		"publicHost":    c.PublicHost,
 		"nodeHost":      nodeHostFrom(""),
 	}
 	if !s.exitVerifiedAt.IsZero() {
@@ -1186,9 +1236,7 @@ func (s *Server) handlePublicHost(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]string{"error": "不是合法的 IP 或域名"})
 			return
 		}
-		c := loadConf()
-		c.PublicHost = h
-		if err := saveConf(c); err != nil {
+		if err := updateConf(func(c *savedConf) { c.PublicHost = h }); err != nil {
 			w.WriteHeader(500)
 			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 			return
@@ -1247,191 +1295,27 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if r.Method == "POST" {
-		var body struct {
-			Token string `json:"token"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			w.WriteHeader(400)
-			json.NewEncoder(w).Encode(map[string]string{"error": "参数错误"})
-			return
-		}
-		jwt, ok := extractJwt(body.Token)
-		if !ok {
-			w.WriteHeader(400)
-			json.NewEncoder(w).Encode(map[string]string{"error": "没有识别到 JWT，请粘贴完整 token 或 .auth_state 内容"})
-			return
-		}
-		info, err := decodeJwt(jwt)
+	// Compatibility endpoint: keep imports bound to the original default account.
+	// Never expose stored login secrets through a read API.
+	if r.Method == http.MethodGet {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		info, tok, err := tokenStatus()
+		c := loadConf()
 		if err != nil {
-			w.WriteHeader(400)
-			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			json.NewEncoder(w).Encode(map[string]any{"valid": false, "error": err.Error(), "path": authState, "hasCred": c.UserAuth != ""})
 			return
 		}
-		if err := writeByJwt(authState, jwt); err != nil {
-			w.WriteHeader(500)
-			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-			return
-		}
-		// 换凭据后必须重启代理，否则新 token 不会被用上
-		s.mu.Lock()
-		c := s.country
-		s.mu.Unlock()
-		if c == "" {
-			c = loadCountry()
-		}
-		go s.Switch(c)
-		s.note("[urnetd] 凭据已更新，重启代理以生效")
-		json.NewEncoder(w).Encode(map[string]any{
-			"ok":         true,
-			"expiresAt":  info.ExpiresAt.Format("2006-01-02 15:04"),
-			"daysLeft":   info.DaysLeft,
-			"expired":    info.Expired,
-			"network":    info.NetworkName,
-			"restarting": true,
-		})
+		json.NewEncoder(w).Encode(map[string]any{"valid": !info.Expired, "expiresAt": info.ExpiresAt.Format("2006-01-02 15:04"), "daysLeft": info.DaysLeft, "network": info.NetworkName, "finger": fingerprint(tok), "path": authState, "hasCred": c.UserAuth != ""})
 		return
 	}
-
-	info, tok, err := tokenStatus()
-	c := loadConf()
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]any{"valid": false, "error": err.Error(), "path": authState, "hasCred": c.UserAuth != ""})
-		return
-	}
-	json.NewEncoder(w).Encode(map[string]any{
-		"valid":     !info.Expired,
-		"expiresAt": info.ExpiresAt.Format("2006-01-02 15:04"),
-		"daysLeft":  info.DaysLeft,
-		"network":   info.NetworkName,
-		"finger":    fingerprint(tok),
-		"path":      authState,
-		"hasCred":   c.UserAuth != "",
-		"userAuth":  c.UserAuth,
-	})
-}
-
-func (s *Server) handleAuthCode(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if r.Method != "POST" {
+	if r.Method != http.MethodPost {
 		w.WriteHeader(405)
 		return
 	}
-	var body struct {
-		Code string `json:"code"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		w.WriteHeader(400)
-		json.NewEncoder(w).Encode(map[string]string{"error": "参数错误"})
-		return
-	}
-	jwt, err := loginWithAuthCode(body.Code)
-	if err != nil {
-		s.note("[urnetd] 授权码登录失败: " + err.Error())
-		w.WriteHeader(400)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-		return
-	}
-	info, err := decodeJwt(jwt)
-	if err != nil {
-		w.WriteHeader(500)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-		return
-	}
-	if err := writeByJwt(authState, jwt); err != nil {
-		w.WriteHeader(500)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-		return
-	}
-	s.mu.Lock()
-	country := s.country
-	s.mu.Unlock()
-	if country == "" {
-		country = loadCountry()
-	}
-	go s.Switch(country)
-	s.note("[urnetd] 授权码登录成功，凭据已更新（剩 " + strconv.Itoa(info.DaysLeft) + " 天）")
-	json.NewEncoder(w).Encode(map[string]any{
-		"ok":        true,
-		"network":   info.NetworkName,
-		"expiresAt": info.ExpiresAt.Format("2006-01-02 15:04"),
-		"daysLeft":  info.DaysLeft,
-	})
+	s.handleAccounts(w, r)
 }
 
-func (s *Server) handleLoginCred(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if r.Method != "POST" {
-		w.WriteHeader(405)
-		return
-	}
-	var body struct {
-		UserAuth string `json:"userAuth"`
-		Password string `json:"password"`
-		Remember bool   `json:"remember"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		w.WriteHeader(400)
-		json.NewEncoder(w).Encode(map[string]string{"error": "参数错误"})
-		return
-	}
-	body.UserAuth = strings.TrimSpace(body.UserAuth)
-	if body.UserAuth == "" || body.Password == "" {
-		w.WriteHeader(400)
-		json.NewEncoder(w).Encode(map[string]string{"error": "账号和密码都要填"})
-		return
-	}
-	jwt, network, err := loginWithPassword(body.UserAuth, body.Password)
-	if err != nil {
-		s.note("[urnetd] 账号密码登录失败: " + err.Error())
-		w.WriteHeader(400)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-		return
-	}
-	info, err := decodeJwt(jwt)
-	if err != nil {
-		w.WriteHeader(500)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-		return
-	}
-	if err := writeByJwt(authState, jwt); err != nil {
-		w.WriteHeader(500)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-		return
-	}
-	if body.Remember {
-		c := loadConf()
-		c.UserAuth = body.UserAuth
-		c.Password = body.Password
-		saveConf(c)
-	} else {
-		c := loadConf()
-		if c.UserAuth != "" || c.Password != "" {
-			c.UserAuth, c.Password = "", ""
-			saveConf(c)
-		}
-	}
-	s.mu.Lock()
-	country := s.country
-	s.mu.Unlock()
-	if country == "" {
-		country = loadCountry()
-	}
-	go s.Switch(country)
-	s.note("[urnetd] 账号密码登录成功，凭据已更新（" + network + "）")
-	json.NewEncoder(w).Encode(map[string]any{
-		"ok":        true,
-		"network":   network,
-		"expiresAt": info.ExpiresAt.Format("2006-01-02 15:04"),
-		"daysLeft":  info.DaysLeft,
-		"remember":  body.Remember,
-	})
-}
-
-// 面板上的「停止并退出」：停掉代理后整个进程退出。
-// 注意：如果装了开机自启（launchd / systemd 的 KeepAlive），会被重新拉起，
-// 那种情况下要先 uninstall 才停得掉。
 func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		w.WriteHeader(405)
@@ -1769,6 +1653,10 @@ func serve() {
 	fmt.Printf("  代理端口:   %d\n", proxyPort)
 
 	// 首次启动没有密码：如果是环境变量给了就直接用，否则提示去页面里设
+	if err := checkConfFile(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	if ensurePassword() {
 		fmt.Println("  面板密码已按 URNETD_PASSWORD 写入")
 	} else if loadConf().PassHash == "" {
@@ -1792,21 +1680,22 @@ func serve() {
 	}
 
 	// 启动时先把凭据弄到本地（macOS 跨 App 容器可能读不了）
-	authStateMissing := ""
 	if p, err := ensureAuthState(authState); err != nil {
-		authStateMissing = err.Error()
+		authState = filepath.Join(filepath.Dir(confFile), "auth_state")
 		fmt.Printf("  提示：读不到 URnetwork App 的凭据（%v），代理可能起不来。\n  手动把 .auth_state 复制到 %s 再重启即可。\n", err, filepath.Join(filepath.Dir(confFile), "auth_state"))
 	} else if p != authState {
 		authState = p
 		fmt.Println("  凭据已复制到本地:", p)
 	}
-	authStateBroken = authStateMissing
+	s.mu.Lock()
+	s.accountID = loadConf().PrimaryAccount
+	s.mu.Unlock()
 
 	// Never kill processes by executable path: other country workers use the same binary.
 	if err := subscriptions.load(); err != nil {
 		s.note("[urnetd] 订阅配置读取失败: " + err.Error())
 	}
-	go subscriptions.reconcile(false)
+	go subscriptions.reconcile()
 	go subscriptions.qualityLoop()
 
 	go func() {
@@ -1823,53 +1712,8 @@ func serve() {
 		}
 	}()
 
-	// 监视凭据文件：App 刷新或命令行导入后，自动重启代理让新 token 生效
-	go func() {
-		var last time.Time
-		if st, err := os.Stat(authState); err == nil {
-			last = st.ModTime()
-			go subscriptions.reconcile(true)
-		}
-		for range time.Tick(30 * time.Second) {
-			st, err := os.Stat(authState)
-			if err != nil || !st.ModTime().After(last) {
-				continue
-			}
-			last = st.ModTime()
-			s.mu.Lock()
-			running, c := s.running, s.country
-			s.mu.Unlock()
-			if !running || c == "" {
-				continue
-			}
-			s.note("[urnetd] 凭据文件已变动，重启代理以生效")
-			go s.Switch(c)
-		}
-	}()
-
-	// 存了账号密码的话，每 6 小时检查一次，快过期就自动续期
-	go func() {
-		for range time.Tick(6 * time.Hour) {
-			c := loadConf()
-			if c.UserAuth == "" || c.Password == "" {
-				continue
-			}
-			info, _, err := tokenStatus()
-			if err == nil && !info.Expired && info.DaysLeft > 5 {
-				continue
-			}
-			jwt, _, err := loginWithPassword(c.UserAuth, c.Password)
-			if err != nil {
-				s.note("[urnetd] 自动续期失败: " + err.Error())
-				continue
-			}
-			if err := writeByJwt(authState, jwt); err != nil {
-				s.note("[urnetd] 自动续期写入失败: " + err.Error())
-				continue
-			}
-			s.note("[urnetd] 凭据已自动续期（文件变动会触发代理重启）")
-		}
-	}()
+	go s.watchAccounts()
+	go s.renewAccounts()
 
 	mux := http.NewServeMux()
 	// 免登录：登录页与登录/登出接口
@@ -1913,9 +1757,10 @@ func serve() {
 	mux.HandleFunc("/api/logs", s.authWrap(s.handleLogs))
 	mux.HandleFunc("/api/shutdown", s.authWrap(s.handleShutdown))
 	mux.HandleFunc("/api/host", s.authWrap(s.handlePublicHost))
+	mux.HandleFunc("/api/accounts", s.authWrap(s.handleAccounts))
 	mux.HandleFunc("/api/token", s.authWrap(s.handleToken))
-	mux.HandleFunc("/api/login-cred", s.authWrap(s.handleLoginCred))
-	mux.HandleFunc("/api/auth-code", s.authWrap(s.handleAuthCode))
+	mux.HandleFunc("/api/login-cred", s.authWrap(s.handleAccounts))
+	mux.HandleFunc("/api/auth-code", s.authWrap(s.handleAccounts))
 	// 获取授权码的示意图（编译进二进制，离线也能看）
 	mux.HandleFunc("/help/authcode.png", s.authWrap(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
@@ -2098,6 +1943,34 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
 .ballmenu.on{display:block}
 .ballmenu .t{font-size:12px;color:var(--muted)}
 .ballmenu .row{margin-top:8px}
+.account-row{display:flex;align-items:center;justify-content:space-between;gap:16px;border-top:1px solid var(--line);padding:16px 0;flex-wrap:wrap}
+.account-row:first-child{margin-top:12px}
+.account-row:last-child{padding-bottom:0}
+.account-row>div:first-child{flex:1 1 280px;min-width:0;overflow-wrap:anywhere}
+.account-row .muted{margin-top:5px}
+#account-feedback,#sub-edit-message{color:#94bcff;font-size:13px;margin-top:10px;overflow-wrap:anywhere}
+#account-dialog{background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:16px;padding:22px;width:min(450px,94vw);overflow-wrap:anywhere}
+#account-dialog::backdrop{background:#08090cc2}
+#account-form h2{font-size:17px;margin:0 0 16px}
+#account-form .field{margin:0 0 14px}
+#account-form input:not([type=checkbox]),#account-form select{width:100%}
+#account-note{margin-top:10px}
+.assignments{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));gap:8px}
+.assignments label{display:flex;align-items:center;gap:10px;padding:9px 12px;background:#191c21;border-radius:10px;font-size:13px}
+.assignments span{flex:1;overflow-wrap:anywhere}
+.assignments select{width:52%;padding:7px}
+.grid>.card,.ritem,.field{min-width:0}
+#view-regions .card+.card{margin-top:14px}
+#sub-status,#sub-quality,#s-account,.sub{overflow-wrap:anywhere}
+.field>input,.field>select{max-width:100%}
+@media(max-width:720px){
+ .app{display:block}.side{position:static;flex-direction:row;align-items:center;justify-content:space-around;width:auto;height:auto;padding:8px 4px}
+ .sidefoot{margin:0}.sidefoot>:not(#logout),.brand,.ball,.ballmenu{display:none}
+ .nav{font-size:12px;flex-direction:column;gap:4px;padding:6px 9px;margin:0}
+ main{padding:12px 10px 50px}.card{padding:13px}.hd{flex-wrap:wrap}
+ .ritem{gap:6px;padding:8px}.ritem select{width:80px}.rlist{max-height:44vh}
+ .row>input{flex-basis:120px}.row>select{flex-basis:130px}.btn{padding:8px 10px}
+}
 </style>
 </head>
 <body>
@@ -2119,6 +1992,10 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="4" width="6" height="6" rx="1.4"/><rect x="14" y="14" width="6" height="6" rx="1.4"/><path d="M10 7h4a3 3 0 0 1 3 3v4"/></svg>
       节点
     </div>
+    <div class="nav" data-view="accounts">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="9" cy="8" r="3.5"/><path d="M2 20v-2a6 5 0 0 1 6-5h2a6 5 0 0 1 6 5v2M15 5a3 3 0 0 1 0 6M18 14q4 1 4 6"/></svg>
+      账号
+    </div>
     <div class="nav" data-view="settings">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3"/><path d="M20 12h1M3 12h1M12 3v1M12 20v1M17.7 6.3l.7-.7M5.6 18.4l.7-.7M17.7 17.7l.7.7M5.6 5.6l.7.7"/></svg>
       设置
@@ -2139,7 +2016,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
       <div class="card guide" id="guide" style="margin-bottom:14px">
         <div class="steps">
           <div class="st"><span class="n">1</span><span>打开 <a href="https://ur.io/" target="_blank" rel="noopener">ur.io</a> 登录（用 Google 账号），点右上角头像 → ACCOUNT TOOLS → <b>Copy Auth Code</b>；还没账号先注册，推荐码 <code>5CAI7C</code>（双方有奖励）</span></div>
-          <div class="st"><span class="n">2</span><span>把授权码粘到「节点」页的「换凭据」里，60 秒内点「用授权码登录」<span class="muted">（码只能用一次）</span></span></div>
+          <div class="st"><span class="n">2</span><span>在「账号」页选择默认账号 → 更新凭据，60 秒内粘贴授权码并提交<span class="muted">（码只能用一次）</span></span></div>
           <div class="st"><span class="n">3</span><span>装 <a href="https://apps.apple.com/us/app/shadowrocket/id932747118" target="_blank" rel="noopener">Shadowrocket</a> <span class="muted">（付费，需美区账号）</span>，扫节点二维码导入，分流规则在客户端里配</span></div>
         </div>
         <button class="x" id="guide-x">收起</button>
@@ -2173,9 +2050,10 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
         </div>
 
         <div class="card">
-          <div class="hd"><span>凭据</span><span class="chip" id="c-jwt">—</span></div>
+          <div class="hd"><span>主入口凭据</span><span class="chip" id="c-jwt">—</span></div>
           <div class="big sm" id="s-jwt">—</div>
-          <div class="sub">到期后重新拿授权码</div>
+          <div class="sub" id="s-account"></div>
+          <button class="btn" data-accounts style="margin-top:10px">管理账号</button>
           <div class="bar"><i id="jwtbar"></i></div>
         </div>
       </div>
@@ -2188,7 +2066,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
         </div>
         <div class="card">
           <div class="hd"><span>连接入口</span></div>
-          <div class="kv"><span>代理端口</span><b>socks5 · 9999</b></div>
+          <div class="kv"><span>代理端口</span><b id="s-port">—</b></div>
           <div class="kv"><span>面板地址</span><b id="s-panel">—</b></div>
           <div class="row" style="margin-top:10px">
             <button class="btn" id="copy2">复制节点地址</button>
@@ -2208,12 +2086,15 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
         <div class="row" style="margin-bottom:12px">
           <input id="q" placeholder="搜索国家地区">
           <button class="btn" id="refresh">刷新列表</button>
-          <button class="btn p" id="sub-save">保存选择并启动</button>
+          <button class="btn" data-accounts>管理账号</button>
           <span class="muted" id="sub-selection-count"></span>
         </div>
-        <p class="muted">选择国家后可设置每国运行 1–8 个独立 socksproxy 会话，总数最多 8 个。每个会话有独立端口并作为单独入口导出；URnetwork 上游仍可能给不同会话分配相同或变化的出口 IP。动态 IP 历史样本不算独立节点。修改后点击「保存选择并启动」。</p>
+        <p class="muted">选择国家后可设置每国运行 1–8 个独立 socksproxy 会话，总数最多 8 个。每个会话有独立端口并作为单独入口导出；URnetwork 上游仍可能给不同会话分配相同或变化的出口 IP。动态 IP 历史样本不算独立节点。在列表下方为每个入口分配账号。</p>
         <div class="rlist" id="regions"></div>
         <div id="region-error" class="err"></div>
+        <div class="hd"><span>入口分配</span><div class="right"><button class="btn" id="sub-reset">撤销修改</button><button class="btn p" id="sub-save" disabled>保存选择并启动</button></div></div>
+        <div class="assignments" id="sub-assignments"></div>
+        <div class="muted" id="sub-edit-message" role="status"></div>
       </div>
       <div class="card">
         <div class="hd"><span>多国家订阅</span></div>
@@ -2242,7 +2123,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
     <section class="view" id="view-node">
       <div class="grid g2">
         <div class="card">
-          <div class="hd"><span>节点</span></div>
+          <div class="hd"><span>主入口</span><span class="chip" id="node-account"></span><div class="right"><button class="btn" data-accounts>管理账号</button></div></div>
           <div class="row" style="margin-bottom:10px">
             <select id="host"></select>
             <button class="btn" id="copy">复制 URI</button>
@@ -2255,23 +2136,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
           <div class="uri" id="uri">—</div>
           <div class="err" id="err"></div>
 
-          <div class="field" style="margin-top:16px">
-            <label>换凭据：粘贴授权码（App → Account Tools → Copy Auth Code，1 分钟有效）</label>
-            <div class="row">
-              <input id="authcode" placeholder="粘贴一次性授权码，越快越好">
-              <button class="btn p" id="docode">用授权码登录</button>
-            </div>
-            <details class="howto">
-              <summary>怎么获取授权码？</summary>
-              <ol>
-                <li>浏览器打开 <a href="https://ur.io/" target="_blank" rel="noopener">ur.io</a> 并登录（Google 账号即可）。</li>
-                <li>点右上角头像（显示你的账户名），展开账户面板。</li>
-                <li>往下拉到 <b>ACCOUNT TOOLS</b>，点 <b>Copy Auth Code</b>。</li>
-                <li>回到这里粘贴，60 秒内点「用授权码登录」。码只能用一次，过期就再复制一个。</li>
-              </ol>
-              <img src="/help/authcode.png" alt="ACCOUNT TOOLS 里 Copy Auth Code 按钮的位置">
-            </details>
-          </div>
+
         </div>
 
         <div class="card">
@@ -2282,35 +2147,65 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
       </div>
     </section>
 
+    <section class="view" id="view-accounts">
+      <div class="card">
+        <div class="hd"><span>URnetwork 账号</span><span class="chip" id="accounts-count">—</span><div class="right"><button class="btn p" id="account-new">添加账号</button></div></div>
+        <div class="muted">主入口用于仪表盘和单节点。订阅入口在「地区」页单独分配，添加账号不会切换已有连接。</div>
+        <div id="account-feedback" role="status"></div>
+        <div id="account-list"></div>
+      </div>
+      <dialog id="account-dialog" aria-labelledby="account-title">
+        <form id="account-form" autocomplete="off">
+          <h2 id="account-title"></h2>
+          <div class="field" id="name-field"><label for="account-name">显示名称</label><input id="account-name" maxlength="32" placeholder="例如：家庭、备用"></div>
+          <div id="account-access">
+            <div class="field"><label for="account-method">登录方式</label><select id="account-method"><option value="code">一次性授权码</option><option value="credentials">账号密码</option><option value="token">导入 JWT / auth_state</option></select></div>
+            <div class="field" id="method-code">
+            <label>粘贴授权码（App → Account Tools → Copy Auth Code，1 分钟有效）</label>
+            <div class="row">
+              <input id="authcode" type="password" autocomplete="off" placeholder="粘贴一次性授权码，越快越好">
+            </div>
+            <details class="howto">
+              <summary>怎么获取授权码？</summary>
+              <ol>
+                <li>浏览器打开 <a href="https://ur.io/" target="_blank" rel="noopener">ur.io</a> 并登录（Google 账号即可）。</li>
+                <li>点右上角头像（显示你的账户名），展开账户面板。</li>
+                <li>往下拉到 <b>ACCOUNT TOOLS</b>，点 <b>Copy Auth Code</b>。</li>
+                <li>回到这里粘贴，60 秒内提交。码只能用一次，过期就再复制一个。</li>
+              </ol>
+              <img src="/help/authcode.png" alt="ACCOUNT TOOLS 里 Copy Auth Code 按钮的位置">
+            </details>
+          </div>
+            <div id="method-credentials" hidden>
+              <div class="field"><label for="uauser">邮箱或用户 ID</label><input id="uauser" autocomplete="off"></div>
+              <div class="field"><label for="uapass">URnetwork 密码</label><input id="uapass" type="password" autocomplete="off"></div>
+              <label class="chk"><input type="checkbox" id="remember">保存账号密码用于自动续期（服务器本地明文）</label>
+            </div>
+            <div class="field" id="method-token" hidden><label for="token">JWT 或完整 .auth_state 内容</label><input type="password" id="token" autocomplete="off" placeholder="粘贴凭据"></div>
+          </div>
+          <div class="muted" id="account-note"></div>
+          <div class="err" role="alert" id="account-error"></div>
+          <div class="row" style="justify-content:flex-end"><button class="btn" type="button" id="account-cancel">取消</button><button class="btn p" id="account-submit">保存账号</button></div>
+        </form>
+      </dialog>
+    </section>
     <section class="view" id="view-settings">
       <div class="card">
         <div class="hd"><span>版本</span></div>
         <div class="kv"><span>urnetd</span><b id="ver2">—</b></div>
         <div class="kv"><span>平台</span><b id="plat">—</b></div>
         <div style="height:18px"></div>
-        <div class="hd"><span>凭据与地址</span><div class="right"><span class="muted" id="tokeninfo"></span></div></div>
+        <div class="hd"><span>对外地址与主入口</span><div class="right"><button class="btn" data-accounts>管理账号</button></div></div>
         <div class="advbody" style="display:grid;gap:14px">
           <div class="field">
             <label>对外地址（手机 / 远端要用哪个地址）</label>
             <div class="row"><input id="pubhost" placeholder="IP / 域名 / auto"><button class="btn" id="savehost">保存</button></div>
           </div>
-          <div class="field">
-            <label>凭据 JWT</label>
-            <div class="row"><input id="token" placeholder="粘贴 JWT 或 .auth_state 内容"><button class="btn" id="savetoken">更新</button></div>
-          </div>
-          <div class="field">
-            <label>或者用账号密码向官方接口换凭据</label>
-            <div class="cols2"><input id="uauser" placeholder="账号（邮箱/用户 ID）"><input id="uapass" type="password" placeholder="密码" autocomplete="off"></div>
-            <div class="row" style="margin-top:8px">
-              <label class="chk"><input type="checkbox" id="remember"><span>记住，快过期时自动续期</span></label>
-              <button class="btn" id="dologin" style="margin-left:auto">账号登录</button>
-            </div>
-          </div>
           <div class="field" style="border-top:1px solid var(--line);padding-top:14px">
-            <label>凭据文件（auth_state）</label>
+            <label>主入口凭据文件（auth_state）</label>
             <div class="uri" id="aspath" style="font-size:11px">—</div>
             <div class="muted" style="margin-top:6px" id="ashint"></div>
-            <div class="row" style="margin-top:8px"><button class="btn" id="ascopy">打开所在文件夹</button></div>
+            <div class="row" style="margin-top:8px"><button class="btn" id="ascopy">复制目录路径</button></div>
           </div>
           <div class="field" style="border-top:1px solid var(--line);padding-top:14px">
             <label>进程</label>
@@ -2333,8 +2228,9 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
   </div>
 </div>
 <script>
+var subAccounts=Object.create(null),subLoading=0,subSaving=false;
 var S=null, HOST='', REG=[], lastNodeKey='';
-var SUB=null, subSelected=[], subCounts={}, subDirty=false, subHostDirty=false;
+var SUB=null, subSelected=[], subCounts=Object.create(null), subDirty=false, subHostDirty=false;
 var exitDisplayCount=3;
 try{var storedExitCount=parseInt(localStorage.getItem('urnetdExitCount'),10);if(storedExitCount>=1&&storedExitCount<=4)exitDisplayCount=storedExitCount}catch(e){}
 function rankedExits(list){
@@ -2387,15 +2283,19 @@ function updateSubLinks(){
   }catch(e){$('sub-clash').value='';$('sub-qx').value='';setText('sub-error',e.message)}
 }
 async function loadSubscriptions(){
+  if(subSaving)return;
+  var seq=++subLoading;
   try{
-    SUB=await get('/api/subscriptions');if(SUB.error) throw new Error(SUB.error);
-    if(!subDirty){subCounts={};SUB.nodes.forEach(function(n){subCounts[n.country]=(subCounts[n.country]||0)+1});subSelected=Object.keys(subCounts)}
+    var data=await get('/api/subscriptions');if(seq!==subLoading||subSaving)return;
+    if(!Array.isArray(data.accounts)) throw new Error('请刷新页面，面板版本不匹配');
+    SUB=data;
+    if(!subDirty)resetAssignments();
     paintRegions();
     if(!$('sub-base').value) $('sub-base').value=location.origin;
     if(!subHostDirty) $('sub-host').value=SUB.nodeHost||'';
-    setText('sub-status',SUB.nodes.map(function(n){var hist=n.exitHistory||[],at=n.exitVerifiedAt?new Date(n.exitVerifiedAt).toLocaleTimeString():'';return (n.label||n.country)+' · 端口 '+n.port+' · '+(n.busy?'切换中':!n.running?'未运行':!n.ready?'SOCKS 尚未就绪':n.probeError?'出口探测失败':n.exitIP?'出口已验证':'等待出口验证')+(n.exitIP?' · '+(n.probeError?'上次验证 ':'出口 ')+n.exitIP+(at?' · '+at:''):'')+(hist.length?' · 动态样本（按最近探测延迟排序） '+exitSummary(hist):'')+(n.latencyMs?' · 最近探测 '+n.latencyMs+' ms':'')+(n.error?' · '+n.error:'')+(n.probeError?' · '+n.probeError:'')}).join('\n')||'尚未选择订阅国家');
+    setText('sub-status',SUB.nodes.map(function(n){var hist=n.exitHistory||[],at=n.exitVerifiedAt?new Date(n.exitVerifiedAt).toLocaleTimeString():'';return (n.label||n.country)+' · '+n.accountName+' · 端口 '+n.port+' · '+(n.busy?'切换中':!n.running?'未运行':!n.ready?'SOCKS 尚未就绪':n.probeError?'出口探测失败':n.exitIP?'出口已验证':'等待出口验证')+(n.exitIP?' · '+(n.probeError?'上次验证 ':'出口 ')+n.exitIP+(at?' · '+at:''):'')+(hist.length?' · 动态样本（按最近探测延迟排序） '+exitSummary(hist):'')+(n.latencyMs?' · 最近探测 '+n.latencyMs+' ms':'')+(n.error?' · '+n.error:'')+(n.probeError?' · '+n.probeError:'')}).join('\n')||'尚未选择订阅国家');
      var qualityNodes=SUB.nodes.slice().sort(function(a,b){var ar=typeof a.qualityRank==='number'?a.qualityRank:-1,br=typeof b.qualityRank==='number'?b.qualityRank:-1;return br-ar||Number(a.port)-Number(b.port)});
-     setHTML('sub-quality',qualityNodes.map(function(n){var q=n.quality||{},match=q.countryMatch===true?'国家匹配':q.countryMatch===false?'国家不匹配':'国家未核验',risk=q.riskScore!=null?'风险分 '+q.riskScore:'风险未知',res=q.residential===true?'住宅属性':q.residential===false?'非住宅属性':'住宅属性未知',qat=n.qualityAt?' · 检测 '+new Date(n.qualityAt).toLocaleString():'';return '<div style="margin:6px 0">'+esc(n.label||n.country)+' · 排名 '+(typeof n.qualityRank==='number'&&n.qualityRank>=0?n.qualityRank:'未评分')+'：'+esc(n.qualityBusy?'质量检测中…':n.qualityError?'质量检测失败：'+n.qualityError:(q.ip?'出口 '+q.ip+' · '+(q.country||'未知国家')+' · '+match+' · '+risk+' · '+res+qat:'未做质量检测'))+'；'+esc(n.speedBusy?'测速中…':n.speedError?'测速失败：'+n.speedError:(n.speedMbps?'测速 '+n.speedMbps+' Mbps'+(n.speedAt?' · '+new Date(n.speedAt).toLocaleString():''):'未测速'))+' <button class="btn" data-probe="quality" data-port="'+esc(n.port)+'">质量检测</button> <button class="btn" data-probe="speed" data-port="'+esc(n.port)+'">测速</button></div>'}).join('')||'尚未选择订阅国家');
+     setHTML('sub-quality',qualityNodes.map(function(n){var q=n.quality||{},match=q.countryMatch===true?'国家匹配':q.countryMatch===false?'国家不匹配':'国家未核验',risk=q.riskScore!=null?'风险分 '+q.riskScore:'风险未知',res=q.residential===true?'住宅属性':q.residential===false?'非住宅属性':'住宅属性未知',qat=n.qualityAt?' · 检测 '+new Date(n.qualityAt).toLocaleString():'';return '<div style="margin:6px 0">'+esc(n.label||n.country)+' · '+esc(n.accountName)+' · 排名 '+(typeof n.qualityRank==='number'&&n.qualityRank>=0?n.qualityRank:'未评分')+'：'+esc(n.qualityBusy?'质量检测中…':n.qualityError?'质量检测失败：'+n.qualityError:(q.ip?'出口 '+q.ip+' · '+(q.country||'未知国家')+' · '+match+' · '+risk+' · '+res+qat:'未做质量检测'))+'；'+esc(n.speedBusy?'测速中…':n.speedError?'测速失败：'+n.speedError:(n.speedMbps?'测速 '+n.speedMbps+' Mbps'+(n.speedAt?' · '+new Date(n.speedAt).toLocaleString():''):'未测速'))+' <button class="btn" data-probe="quality" data-port="'+esc(n.port)+'">质量检测</button> <button class="btn" data-probe="speed" data-port="'+esc(n.port)+'">测速</button></div>'}).join('')||'尚未选择订阅国家');
     updateSubLinks();
   }catch(e){setText('sub-error',e.message)}
 }
@@ -2413,7 +2313,7 @@ async function post(u,b){return parseResponse(await fetch(u,{method:'POST',heade
 function fmtUp(s){if(s==null||s<0) return '—'; var h=Math.floor(s/3600),m=Math.floor(s%3600/60); return (h?h+'h ':'')+m+'m'}
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
 
-var TITLES={dash:'仪表盘',regions:'地区',node:'节点',settings:'设置'};
+var TITLES={dash:'仪表盘',regions:'地区',node:'节点',accounts:'账号',settings:'设置'};
 function showView(v){
   var i, vs=document.querySelectorAll('.view');
   for(i=0;i<vs.length;i++) vs[i].classList.remove('on');
@@ -2424,6 +2324,7 @@ function showView(v){
   try{ localStorage.setItem('urnetdView', v); }catch(e){}
   if(v==='node'){ lastNodeKey=''; paintNode(); }
   if(v==='regions'){ loadSubscriptions(); }
+  if(v==='accounts'){ loadAccounts(); }
   if(v==='dash'){ paintQuick(); }
 }
 
@@ -2464,6 +2365,7 @@ function paint(){
   setText('s-lat', S.probeErr?'失败':(S.latencyMs?S.latencyMs+' ms':'—'));
   setText('s-jwt', S.jwtDays>=0?S.jwtDays+' 天':'未知');
   setText('s-panel', location.origin);
+  setText('s-account',S.accountName);setText('node-account',S.accountName);setText('s-port','SOCKS5 · '+S.port);
   var cj=$('c-jwt');
   if(cj){ cj.className='chip '+(S.jwtDays<0?'':(S.jwtDays<7?'warn':'ok')); cj.textContent=S.jwtDays<0?'未知':(S.jwtDays<7?'即将过期':'有效'); }
   var b=$('jwtbar'); if(b){ var p=Math.max(0,Math.min(100,Math.round((S.jwtDays/30)*100))); b.style.width=(S.jwtDays<0?0:p)+'%'; }
@@ -2535,6 +2437,7 @@ function paintRegions(){
     if(country) Array.from(box.querySelectorAll('input[data-country]')).some(function(input){if(input.getAttribute('data-country')===country){input.focus({preventScroll:true});return true}return false});
     else if(countCountry) Array.from(box.querySelectorAll('select[data-count-country]')).some(function(select){if(select.getAttribute('data-count-country')===countCountry){select.focus({preventScroll:true});return true}return false});
   }
+  paintAssignments();
   var total=subSelected.reduce(function(sum,c){return sum+(subCounts[c]||1)},0);setText('sub-selection-count','已选 '+subSelected.length+' 个国家 · '+total+' / '+((SUB&&SUB.maxNodes)||8)+' 个节点'+(subDirty?' · 未保存':''));
 }
 
@@ -2574,19 +2477,129 @@ async function logs(){
   }catch(e){}
 }
 
-async function loadToken(){
-  try{
-    var t=await get('/api/token');
-    if(t.userAuth){ if($('uauser')) $('uauser').value=t.userAuth; if($('remember')) $('remember').checked=true; }
-    var auto=t.hasCred?'　· 已存账号，将自动续期':'';
-    var box=$('tokeninfo');
-    if(box){
-      if(t.error){ box.textContent='凭据: 读不到 —— '+t.error; box.style.color='#ff9d9d'; }
-      else if(t.valid===false){ box.textContent='凭据已过期（'+t.expiresAt+'），请更新'+auto; box.style.color='#ff9d9d'; }
-      else { box.textContent='有效期至 '+t.expiresAt+'（剩 '+t.daysLeft+' 天）· '+t.network+auto; box.style.color=''; }
-    }
-  }catch(e){}
+var accounts=[],editing=null,accountSaving=false,accountRequestNo=0;
+function accountStatus(a){return ({valid:'未过期',expired:'已过期',missing:'未登录',invalid:'凭据异常'})[a.status]||'未知'}
+function renderAccounts(){
+  setText('accounts-count',accounts.length+' 个');
+  setHTML('account-list',accounts.map(function(a,i){
+    function action(k,t,style){return '<button class="btn '+(style||'')+'" data-action="'+k+'" data-index="'+i+'" '+(accountSaving?'disabled':'')+'>'+t+'</button>'}
+    var status=a.status==='valid'?'ok':a.status==='missing'?'':'bad';
+    return '<div class="account-row"><div><div class="row"><strong>'+esc(a.name)+'</strong>'+
+      (a.primary?'<span class="chip">主入口</span>':'')+(a.id===''?'<span class="chip">默认</span>':'')+
+      '<span class="chip '+status+'">'+accountStatus(a)+'</span></div><div class="muted">'+
+      (a.network?esc(a.network)+' · ':'')+(a.expiresAt?new Date(a.expiresAt).toLocaleString()+' 到期 · ':'')+
+      (a.remember?'自动续期已开启':'手动续期')+'</div><div class="muted">订阅：'+esc(a.nodes.join('、')||'未绑定')+'</div></div>'+
+      '<div class="row">'+(a.primary||a.status!=='valid'?'':action('primary','设为主入口'))+action('update',a.status==='missing'?'登录':'更新凭据')+action('rename','改名')+
+      (a.remember?action('forget','关闭续期'):'')+(a.id&&!a.primary&&!a.nodes.length?action('delete','删除','d'):'')+'</div></div>'
+  }).join(''));
 }
+async function loadAccounts(){
+  var seq=++accountRequestNo;
+  try{var r=await get('/api/accounts');if(seq!==accountRequestNo)return;accounts=r.accounts;renderAccounts()}
+  catch(e){setText('account-feedback',e.message)}
+}
+function showMethod(){
+  ['code','token','credentials'].forEach(function(m){$('method-'+m).hidden=$('account-method').value!==m});
+}
+function openAccount(action,a){
+  if(accountSaving)return;
+  editing={action:action,id:a?a.id:''};
+  $('account-form').reset();showMethod();
+  $('name-field').hidden=action!=='create'&&action!=='rename';
+  $('account-access').hidden=action!=='update'&&action!=='create';
+  $('account-name').value=a?a.name:'';
+  var label={create:'添加账号',update:'更新凭据',rename:'修改名称',primary:'设为主入口',forget:'关闭自动续期',delete:'删除账号'}[action];
+  setText('account-title',label+(a?' · '+a.name:''));
+  setText('account-note',{
+    create:'添加后可在「地区」页分配给节点，或手动设为主入口。',
+    update:'新凭据生效时会重启绑定的入口。授权码、JWT 或未勾选保存的密码登录会清除旧的续期信息。',
+    rename:'只更改面板中的名称，不影响连接或订阅。',
+    primary:'运行中的主入口将短暂断开，其他订阅入口继续使用原账号。',
+    forget:'删除已保存的账号密码，现有凭据到期前仍可继续使用。',
+    delete:'将删除此账号的本地凭据、凭据备份及保存的密码，无法撤销。'
+  }[action]);
+  setText('account-error','');setText('account-submit',label);
+  $('account-submit').className='btn '+(action==='delete'?'d':'p');
+  $('account-dialog').showModal();
+}
+on('account-new','click',function(){openAccount('create')});
+on('account-list','click',function(e){
+  var b=e.target.closest('button[data-action]');if(b)openAccount(b.dataset.action,accounts[Number(b.dataset.index)])
+});
+on('account-method','change',showMethod);
+on('account-cancel','click',function(){$('account-dialog').close()});
+on('account-dialog','cancel',function(e){if(accountSaving)e.preventDefault()});
+on('account-dialog','close',function(){$('account-form').reset(); editing=null});
+on('account-form','submit',async function(e){
+  e.preventDefault();if(accountSaving||!editing)return;
+  var body=Object.assign({},editing),action=body.action,submit=$('account-submit'),label=submit.textContent;
+  try{
+    if(action==='rename'||action==='create'){
+      body.name=$('account-name').value.trim();if(!body.name)throw new Error('请输入账号名称');
+    }
+    if(action==='create'||action==='update'){
+      switch($('account-method').value){
+      case 'code':body.code=$('authcode').value.trim();if(!body.code)throw new Error('请粘贴授权码');break;
+      case 'token':body.token=$('token').value.trim();if(!body.token)throw new Error('请粘贴凭据');break;
+      case 'credentials':body.userAuth=$('uauser').value.trim();body.password=$('uapass').value;body.remember=$('remember').checked;
+        if(!body.userAuth||!body.password)throw new Error('请填写账号和密码');break;
+      }
+    }
+    accountSaving=submit.disabled=$('account-cancel').disabled=true;
+    setText('account-error','');submit.textContent='处理中…';
+    await post('/api/accounts'+(!body.id&&action!=='create'?'?default=1':''),body);
+    $('account-dialog').close();
+    setText('account-feedback',({create:'已添加账号，可前往「地区」分配入口。',update:'凭据已保存，请查看绑定入口的运行状态。',primary:'已切换主入口账号。',delete:'账号已删除。',rename:'账号名称已更新。',forget:'已关闭自动续期。'})[action]);
+    if(['create','update','primary','delete'].includes(action)) loadRegions(true);
+    poll();loadAccounts();
+  }catch(err){setText('account-error',err.message)}
+  finally{accountSaving=submit.disabled=$('account-cancel').disabled=false;submit.textContent=label}
+});
+document.querySelectorAll('[data-accounts]').forEach(function(b){b.addEventListener('click',function(){showView('accounts')})});
+function defaultAssignment(){
+  var available=(SUB.accounts||[]).filter(function(a){return a.status==='valid'});
+  return (available.find(function(a){return a.primary})||available[0]||{id:''}).id;
+}
+function resetAssignments(){
+  subCounts=Object.create(null);subAccounts=Object.create(null);
+  SUB.nodes.forEach(function(n){
+    var c=n.country,i=(n.slot||1)-1;
+    if(!subAccounts[c])subAccounts[c]=[];
+    subAccounts[c][i]=n.accountId||'';subCounts[c]=(subCounts[c]||0)+1;
+  });
+  subSelected=Object.keys(subCounts);subDirty=false;
+}
+function paintAssignments(){
+  if(!SUB)return;
+  var html='',valid=true;
+  subSelected.forEach(function(c){
+    var ids=subAccounts[c]||(subAccounts[c]=[]);
+    for(var i=0;i<subCounts[c];i++){
+      if(ids[i]==null)ids[i]=defaultAssignment();
+      var id=ids[i],name=c+(i?'-'+(i+1):''),found=false;
+      var old=SUB.nodes.find(function(n){return n.country===c&&(n.slot||1)===i+1});
+      var options=SUB.accounts.map(function(a){
+        var selected=a.id===id,disabled=a.status!=='valid'&&(!old||old.accountId!==a.id);
+        if(selected){found=true;if(disabled)valid=false}
+        return '<option value="'+esc(a.id)+'"'+(selected?' selected':'')+(disabled?' disabled':'')+'>'+esc(a.name)+(a.status==='valid'?'':' · '+accountStatus(a))+'</option>'
+      }).join('');
+      if(!found){valid=false;options='<option disabled selected>请重新选择账号</option>'+options}
+      html+='<label><span>'+esc(name)+'</span><select aria-label="'+esc(name)+' 账号" data-country="'+esc(c)+'" data-slot="'+i+'">'+options+'</select></label>';
+    }
+  });
+  var box=$('sub-assignments');
+  if(box.dataset.rendered!==html){box.innerHTML=html||'<span class="muted">勾选国家后，在这里逐个指定账号。</span>';box.dataset.rendered=html}
+  $('sub-save').disabled=subSaving||!valid;
+  $('sub-reset').disabled=subSaving||!subDirty;
+  if(!valid)setText('sub-edit-message','有入口尚未选择有效账号，请先登录或更换账号。');
+  else if(subDirty&&!subSaving&&box.dataset.dirty!=='1')setText('sub-edit-message','尚未保存。更换账号会短暂中断对应入口，未改动的入口不受影响。');
+  box.dataset.dirty=subDirty&&valid?'1':'';
+}
+on('sub-assignments','change',function(e){
+  var sel=e.target;if(!sel.matches('select[data-slot]'))return;
+  subAccounts[sel.dataset.country][Number(sel.dataset.slot)]=sel.value;subDirty=true;clearSubNodeLinks();paintRegions();
+});
+on('sub-reset','click',function(){resetAssignments();setText('sub-edit-message','');paintRegions()});
 function bindPush(id, endpoint, label, confirmText){
   var b=$(id); if(!b) return;
   b.addEventListener('click',async function(){
@@ -2624,11 +2637,18 @@ on('sub-quality','click',async function(e){
   catch(err){setText('sub-error',err.message)} finally {setTimeout(function(){b.disabled=false},1200)}
 });
 on('sub-save','click',async function(){
-  clearSubNodeLinks();
-  var saved=subSelected.map(function(country){return {country:country,count:subCounts[country]||1}});
-  this.disabled=true;setText('sub-error','');
-  try{var r=await post('/api/subscriptions',{nodes:saved});if(r.error) throw new Error(r.error);subDirty=false;await loadSubscriptions()}
-  catch(e){setText('sub-error',e.message)}finally{this.disabled=false}
+  if(!SUB||subSaving)return;
+  var saved=subSelected.map(function(country){return {country:country,count:subCounts[country],accountIds:subAccounts[country].slice(0,subCounts[country])}});
+  var affected=SUB.nodes.filter(function(n){var t=saved.find(function(c){return c.country===n.country});return !t||t.accountIds[(n.slot||1)-1]!==n.accountId});
+  if(affected.length&&!confirm('以下入口将停止或切换账号，现有连接会断开：'+affected.map(function(n){return n.label}).join('、')+'。继续保存？'))return;
+  clearSubNodeLinks();subLoading++;subSaving=true;this.disabled=true;
+  $('regions').inert=$('sub-assignments').inert=true;$('sub-reset').disabled=true;
+  setText('sub-edit-message','保存中…');
+  var success=false;
+  try{await post('/api/subscriptions',{nodes:saved});subDirty=false;success=true}
+  catch(e){setText('sub-edit-message',e.message)}
+  finally{subSaving=false;$('regions').inert=$('sub-assignments').inert=false;this.disabled=false;$('sub-reset').disabled=!subDirty}
+  if(success){setText('sub-edit-message','入口分配已保存，启动状态见下方。');await loadSubscriptions()}
 });
 async function copySubscription(format){
   var input=$('sub-'+format);if(!input.value) return;
@@ -2653,25 +2673,27 @@ on('sub-copy-nodes','click',async function(){
 on('sub-copy-format','change',clearSubNodeLinks);
 on('sub-import-clash','click',function(){if($('sub-clash').value) location.href='clash://install-config?url='+encodeURIComponent($('sub-clash').value)+'&name=URnetwork'});
 setInterval(function(){if($('view-regions').classList.contains('on')) loadSubscriptions()},5000);
+setInterval(function(){if($('view-accounts').classList.contains('on')&&!accountSaving&&!$('account-dialog').open)loadAccounts()},30000);
 
 on('regions','change',function(e){
   var input=e.target;if(!input.matches('input[data-country]')) return;
+  if(!SUB||subSaving){input.checked=!input.checked;return}
   var country=input.getAttribute('data-country'),i=subSelected.indexOf(country);
   if(input.checked&&i<0){
     var maxCountries=(SUB&&SUB.maxCountries)||8,maxNodes=(SUB&&SUB.maxNodes)||8;
     var currentTotal=subSelected.reduce(function(sum,c){return sum+(subCounts[c]||1)},0);
-    if(subSelected.length>=maxCountries){input.checked=false;setText('sub-error','选择的国家太多');return}
-    if(currentTotal+1>maxNodes){input.checked=false;setText('sub-error','每国节点总数不能超过 '+maxNodes);return}
+    if(subSelected.length>=maxCountries){input.checked=false;setText('sub-edit-message','选择的国家太多');return}
+    if(currentTotal+1>maxNodes){input.checked=false;setText('sub-edit-message','所有国家合计最多 '+maxNodes);return}
     subSelected.push(country);subCounts[country]=subCounts[country]||1
   }
-  else if(!input.checked&&i>=0){subSelected.splice(i,1);delete subCounts[country]}
+  else if(!input.checked&&i>=0){subSelected.splice(i,1);delete subCounts[country];delete subAccounts[country]}
   subDirty=true;clearSubNodeLinks();paintRegions();
 });
 on('regions','change',function(e){
   var select=e.target;if(!select.matches('select[data-count-country]')) return;
   var country=select.getAttribute('data-count-country'),count=parseInt(select.value,10);
   var other=subSelected.reduce(function(sum,c){return sum+(c===country?0:(subCounts[c]||1))},0);
-  if(other+count>((SUB&&SUB.maxNodes)||8)){setText('sub-error','每国节点总数不能超过 '+((SUB&&SUB.maxNodes)||8));select.value=String(subCounts[country]||1);return}
+  if(other+count>((SUB&&SUB.maxNodes)||8)){setText('sub-edit-message','所有国家合计最多 '+((SUB&&SUB.maxNodes)||8));select.value=String(subCounts[country]||1);return}
   subCounts[country]=count;subDirty=true;clearSubNodeLinks();paintRegions();
 });
 on('quick','click',function(e){
@@ -2701,6 +2723,7 @@ function paintAuth(){
   if(!S) return;
   setText('aspath', S.authState||'—');
   var local = S.authLocal||'';
+  if(S.accountId){setText('ashint','当前主入口：'+S.accountName+' · 使用独立凭据。');return}
   var usingLocal = local && S.authState===local;
   setText('ashint', usingLocal
     ? '正在用这个目录里的副本。'
@@ -2708,10 +2731,10 @@ function paintAuth(){
 }
 on('ascopy','click',function(){
   if(!S) return;
-  var p = S.authLocal||S.authState||'';
-  var i = p.lastIndexOf('/');
+  var p = S.authState||S.authLocal||'';
+  var i = Math.max(p.lastIndexOf('/'),p.lastIndexOf('\\'));
   var dir = i>0 ? p.slice(0,i) : p;
-  copyText(dir, this, '打开所在文件夹');
+  copyText(dir, this, '复制目录路径');
 });
 on('orb','click',async function(){
   if(!S||S.busy) return;
@@ -2737,40 +2760,6 @@ on('savehost','click',async function(){
     else { b.textContent='已保存'; HOST=''; lastNodeKey=''; poll(); }
   }catch(e){ b.textContent='失败'; }
   setTimeout(function(){b.textContent=old},1400);
-});
-on('savetoken','click',async function(){
-  var b=this, old='更新', t=$('token').value.trim();
-  if(!t){ setText('err','先粘贴 token'); return; }
-  b.textContent='校验中…';
-  try{
-    var r=await post('/api/token',{token:t});
-    if(r.error){ setText('err', r.error); b.textContent='失败'; }
-    else { b.textContent='已更新'; $('token').value=''; setText('tokeninfo','已更新至 '+r.expiresAt); loadToken(); setTimeout(poll,1500); }
-  }catch(e){ b.textContent='失败'; }
-  setTimeout(function(){b.textContent=old},1600);
-});
-on('docode','click',async function(){
-  var b=this, old='用授权码登录', c=$('authcode').value.trim();
-  if(!c){ setText('err','先粘贴授权码（1 分钟内有效）'); return; }
-  b.textContent='登录中…';
-  try{
-    var r=await post('/api/auth-code',{code:c});
-    if(r.error){ setText('err','授权码登录失败: '+r.error); b.textContent='失败'; }
-    else { b.textContent='已登录'; $('authcode').value=''; setText('err','登录成功，凭据至 '+r.expiresAt+'，代理重启中…'); loadToken(); setTimeout(poll,1500); }
-  }catch(e){ b.textContent='失败'; }
-  setTimeout(function(){b.textContent=old},1800);
-});
-on('dologin','click',async function(){
-  var b=this, old='账号登录';
-  var ua=$('uauser').value.trim(), pw=$('uapass').value;
-  if(!ua||!pw){ setText('err','账号和密码都要填'); return; }
-  b.textContent='登录中…'; setText('err','');
-  try{
-    var r=await post('/api/login-cred',{userAuth:ua,password:pw,remember:$('remember').checked});
-    if(r.error){ setText('err','登录失败: '+r.error); b.textContent='失败'; }
-    else { b.textContent='已登录'; $('uapass').value=''; setText('err','登录成功，凭据至 '+r.expiresAt); loadToken(); setTimeout(poll,1500); }
-  }catch(e){ b.textContent='失败'; }
-  setTimeout(function(){b.textContent=old},1800);
 });
 on('shutdown','click',async function(){
   if(!confirm('停止代理并退出 urnetd？之后需要重新打开 app 才会恢复。')) return;
@@ -2851,7 +2840,7 @@ for(var i=0;i<navs.length;i++){
   showView(v);
 })();
 
-poll(); loadRegions(false); logs(); loadToken();
+poll(); loadRegions(false); logs();
 setInterval(poll,2000);
 setInterval(logs,2500);
 </script>

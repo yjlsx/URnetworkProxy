@@ -261,14 +261,27 @@ func TestNodeProbeStateResetClearsOldMeasurements(t *testing.T) {
 // A real child process/listener, without URnetwork credentials or network access.
 func TestMain(m *testing.M) {
 	if os.Getenv("URNET_TEST_WORKER") == "1" {
-		addr, country := "", ""
+		addr, country, path := "", "", ""
 		for i := 1; i+1 < len(os.Args); i++ {
 			switch os.Args[i] {
+			case "--auth-state":
+				path = os.Args[i+1]
 			case "--addr":
 				addr = os.Args[i+1]
 			case "--country":
 				country = os.Args[i+1]
 			}
+		}
+		if os.Getenv("URNET_TEST_REPORT_PROFILE") == "1" {
+			tok, err := readByJwt(path)
+			if err != nil {
+				os.Exit(3)
+			}
+			info, err := decodeJwt(tok)
+			if err != nil || info.NetworkName == "reject" {
+				os.Exit(4)
+			}
+			country += "/" + info.NetworkName
 		}
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {

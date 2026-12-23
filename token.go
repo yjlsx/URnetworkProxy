@@ -150,14 +150,12 @@ func writeByJwt(path, jwt string) error {
 	}
 	// 留一份旧文件，新 token 万一不好用可以手动回滚
 	if b, err := os.ReadFile(path); err == nil && len(b) > 0 {
-		os.WriteFile(path+".bak", b, 0o600)
+		if err := writePrivateFile(path+".bak", b); err != nil {
+			return err
+		}
 	}
 	// 先写临时文件再改名，避免读方拿到半个文件
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writePrivateFile(path, out)
 }
 
 // ---------- 命令行 ----------

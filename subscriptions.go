@@ -20,9 +20,10 @@ const clientProbeIntervalSeconds = 24 * 60 * 60
 const maxSubscriptionNodes = 8
 
 type subscriptionNode struct {
-	Country string `json:"country"`
-	Slot    int    `json:"slot,omitempty"`
-	Port    int    `json:"port"`
+	AccountID string `json:"accountId,omitempty"`
+	Country   string `json:"country"`
+	Slot      int    `json:"slot,omitempty"`
+	Port      int    `json:"port"`
 }
 
 func subscriptionNodeKey(n subscriptionNode) string {
@@ -40,11 +41,12 @@ func subscriptionNodeLabel(n subscriptionNode) string {
 }
 
 type subscriptionManager struct {
-	mu      sync.Mutex
-	opMu    sync.Mutex
-	nodes   []subscriptionNode
-	workers map[string]*Server
-	closed  bool
+	mu         sync.Mutex
+	opMu       sync.Mutex
+	nodes      []subscriptionNode
+	workers    map[string]*Server
+	closed     bool
+	loadFailed bool
 }
 
 var subscriptions = &subscriptionManager{workers: make(map[string]*Server)}
@@ -57,11 +59,10 @@ func (s *Server) handleSubscriptionLinks(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	nodes := subscriptions.snapshot()
 	var running []subscriptionNode
 	subscriptions.mu.Lock()
-	for _, n := range nodes {
-		if worker := subscriptions.workers[subscriptionNodeKey(n)]; worker != nil {
+	for _, n := range subscriptions.nodes {
+		if worker := subscriptions.workers[subscriptionNodeKey(n)]; worker != nil && worker.accountID == n.AccountID && (worker.port == 0 || worker.port == n.Port) {
 			worker.mu.Lock()
 			active := worker.running && worker.ready && !worker.busy && !worker.retired
 			worker.mu.Unlock()
@@ -117,7 +118,7 @@ func validateNodes(nodes []subscriptionNode) error {
 		}
 		key := subscriptionNodeKey(subscriptionNode{Country: n.Country, Slot: slot})
 		countrySlot := fmt.Sprintf("%s#%d", n.Country, slot)
-		if n.Country == "" || strings.ContainsAny(n.Country, ",\r\n=") || len(n.Country) > 100 || slot < 1 || slot > maxSubscriptionNodes || keys[key] || slots[countrySlot] {
+		if !validAccountID(n.AccountID) || n.Country == "" || strings.ContainsAny(n.Country, ",\r\n=") || len(n.Country) > 100 || slot < 1 || slot > maxSubscriptionNodes || keys[key] || slots[countrySlot] {
 			return fmt.Errorf("国家名称为空、节点序号无效或包含不支持的字符")
 		}
 		_, panelPort, _ := net.SplitHostPort(listenAddr)
@@ -142,6 +143,7 @@ func allocateNodes(countries []string, old []subscriptionNode) ([]subscriptionNo
 		n := subscriptionNode{Country: c, Slot: counts[c]}
 		for _, existing := range old {
 			if subscriptionNodeKey(existing) == subscriptionNodeKey(n) {
+				n.AccountID = existing.AccountID
 				n.Port = existing.Port
 				used[n.Port] = true
 				break
@@ -164,7 +166,8 @@ func allocateNodes(countries []string, old []subscriptionNode) ([]subscriptionNo
 	return nodes, validateNodes(nodes)
 }
 
-func (m *subscriptionManager) load() error {
+func (m *subscriptionManager) load() (err error) {
+	defer func() { m.mu.Lock(); m.loadFailed = err != nil; m.mu.Unlock() }()
 	b, err := os.ReadFile(subscriptionFile())
 	if os.IsNotExist(err) {
 		return nil
@@ -192,11 +195,71 @@ func (m *subscriptionManager) snapshot() []subscriptionNode {
 }
 
 func (m *subscriptionManager) configure(countries []string) error {
+	return m.configureAccounts(countries, nil)
+}
+
+func (m *subscriptionManager) usesAccount(id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.loadFailed {
+		return true
+	}
+	for _, n := range m.nodes {
+		if n.AccountID == id {
+			return true
+		}
+	}
+	for _, w := range m.workers {
+		if w.accountID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// Missing accountIds in an old request preserve the existing bindings. Only
+// a new slot without an explicit selection uses the original default account.
+func (m *subscriptionManager) configureAccounts(countries []string, ids map[string][]string) error {
+	confMu.Lock()
+	defer confMu.Unlock()
+	if err := checkConfFile(); err != nil {
+		return err
+	}
+	c := loadConf()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.loadFailed {
+		return fmt.Errorf("原订阅文件读取失败，已阻止覆盖，请先修复原文件")
+	}
 	nodes, err := allocateNodes(countries, m.nodes)
 	if err != nil {
 		return err
+	}
+	for i, n := range nodes {
+		selected, ok := ids[n.Country]
+		if !ok {
+			continue
+		}
+		if len(selected) < n.Slot {
+			return fmt.Errorf("账号数量与节点数量不匹配")
+		}
+		id := selected[n.Slot-1]
+		if _, found := c.account(id); !found {
+			return fmt.Errorf("账号不存在，请刷新后重试")
+		}
+		existing := false
+		for _, old := range m.nodes {
+			if subscriptionNodeKey(old) == subscriptionNodeKey(n) && old.AccountID == id {
+				existing = true
+				break
+			}
+		}
+		if !existing {
+			if err := usableAccount(c, id); err != nil {
+				return err
+			}
+		}
+		nodes[i].AccountID = id
 	}
 	b, err := json.MarshalIndent(nodes, "", "  ")
 	if err != nil {
@@ -205,11 +268,7 @@ func (m *subscriptionManager) configure(countries []string) error {
 	if err := os.MkdirAll(filepath.Dir(subscriptionFile()), 0700); err != nil {
 		return err
 	}
-	tmp := subscriptionFile() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, subscriptionFile()); err != nil {
+	if err := writePrivateFile(subscriptionFile(), b); err != nil {
 		return err
 	}
 	m.nodes = nodes
@@ -225,21 +284,27 @@ func retireWorker(w *Server) {
 	w.stopLocked()
 }
 
-func (m *subscriptionManager) reconcile(restart bool) {
+func (m *subscriptionManager) reconcile()               { m.apply(nil) }
+func (m *subscriptionManager) refreshAccount(id string) { m.apply(&id) }
+func (m *subscriptionManager) apply(refresh *string) {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	if m.closed {
 		return
 	}
 	nodes := m.snapshot()
-	wanted := make(map[string]int)
+	wanted := make(map[string]subscriptionNode)
 	for _, n := range nodes {
-		wanted[subscriptionNodeKey(n)] = n.Port
+		wanted[subscriptionNodeKey(n)] = n
 	}
 	m.mu.Lock()
 	var retired []*Server
 	for key, w := range m.workers {
-		if restart || wanted[key] != w.port {
+		n := wanted[key]
+		if refresh != nil {
+			continue
+		}
+		if n.Port != w.port || n.AccountID != w.accountID {
 			retired = append(retired, w)
 			delete(m.workers, key)
 		}
@@ -250,21 +315,31 @@ func (m *subscriptionManager) reconcile(restart bool) {
 	}
 	// Start sequentially to avoid an authentication burst against the upstream API.
 	for _, n := range nodes {
+		if refresh != nil && n.AccountID != *refresh {
+			continue
+		}
 		key := subscriptionNodeKey(n)
 		m.mu.Lock()
 		w := m.workers[key]
+		// A token refresh may race a saved rebind. Only the full reconcile
+		// is allowed to create workers and change their ownership.
+		if refresh != nil && (w == nil || w.accountID != *refresh || w.port != n.Port) {
+			m.mu.Unlock()
+			continue
+		}
 		fresh := w == nil
 		if fresh {
 			w = NewServer()
 			w.port = n.Port
+			w.accountID = n.AccountID
 			w.isolated = true
 			m.workers[key] = w
 		}
 		m.mu.Unlock()
 		w.mu.Lock()
-		running := w.running
+		running, rev := w.running, w.credential
 		w.mu.Unlock()
-		if fresh || !running {
+		if fresh || !running || (refresh != nil && rev != credentialRevision(accountPath(n.AccountID))) {
 			w.Switch(n.Country)
 		}
 	}
@@ -334,8 +409,8 @@ func (m *subscriptionManager) runQualityCycle() {
 func (m *subscriptionManager) stopAll() {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	m.closed = true
 	m.mu.Lock()
+	m.closed = true
 	workers := m.workers
 	m.workers = make(map[string]*Server)
 	m.mu.Unlock()
@@ -404,14 +479,16 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Countries []string `json:"countries"`
 			Nodes     []struct {
-				Country string `json:"country"`
-				Count   int    `json:"count"`
+				Country    string   `json:"country"`
+				Count      int      `json:"count"`
+				AccountIDs []string `json:"accountIds"`
 			} `json:"nodes"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body); err != nil {
 			fail(400, err)
 			return
 		}
+		ids := map[string][]string{}
 		countries := body.Countries
 		if body.Nodes != nil {
 			countries = nil
@@ -425,6 +502,13 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 				if requested.Count < 1 || requested.Count > maxSubscriptionNodes || len(countries)+requested.Count > maxSubscriptionNodes {
 					fail(400, fmt.Errorf("每个国家至少 1 个节点，总数最多 %d 个", maxSubscriptionNodes))
 					return
+				}
+				if requested.AccountIDs != nil {
+					if len(requested.AccountIDs) != requested.Count {
+						fail(400, fmt.Errorf("请为每个节点选择一个账号"))
+						return
+					}
+					ids[requested.Country] = requested.AccountIDs
 				}
 				for i := 0; i < requested.Count; i++ {
 					countries = append(countries, requested.Country)
@@ -465,23 +549,26 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if err := subscriptions.configure(countries); err != nil {
+		if err := subscriptions.configureAccounts(countries, ids); err != nil {
 			fail(400, err)
 			return
 		}
-		go subscriptions.reconcile(false)
+		go subscriptions.reconcile()
 	} else if r.Method != "GET" {
 		w.WriteHeader(405)
 		return
 	}
-	nodes := subscriptions.snapshot()
-	states := make([]map[string]any, 0, len(nodes))
+	c := loadConf()
 	subscriptions.mu.Lock()
+	nodes := append([]subscriptionNode{}, subscriptions.nodes...)
+	states := make([]map[string]any, 0, len(nodes))
 	for _, n := range nodes {
 		state := map[string]any{"country": n.Country, "port": n.Port, "running": false, "ready": false, "busy": false, "error": "", "probeError": "", "exitIP": "", "exitVerifiedAt": nil, "latencyMs": int64(0), "exitHistory": []exitObservation{}}
+		state["accountId"] = n.AccountID
+		state["accountName"] = c.accountName(n.AccountID)
 		state["slot"] = n.Slot
 		state["label"] = subscriptionNodeLabel(n)
-		if worker := subscriptions.workers[subscriptionNodeKey(n)]; worker != nil {
+		if worker := subscriptions.workers[subscriptionNodeKey(n)]; worker != nil && worker.accountID == n.AccountID && (worker.port == 0 || worker.port == n.Port) {
 			worker.mu.Lock()
 			state["running"] = worker.running
 			state["ready"] = worker.ready
@@ -495,6 +582,11 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 			state["latencyMs"] = worker.latency
 			state["exitHistory"] = append([]exitObservation(nil), worker.exitHistory...)
 			worker.mu.Unlock()
+		} else {
+			state["busy"] = !subscriptions.closed
+			state["qualityRank"] = -1
+			states = append(states, state)
+			continue
 		}
 		probe := nodeProbeStateFor(n.Port)
 		probe.mu.Lock()
@@ -520,5 +612,5 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 	}
 	subscriptions.mu.Unlock()
 	probeBusy := isNodeProbeRunning()
-	json.NewEncoder(w).Encode(map[string]any{"nodes": states, "nodeHost": nodeHostFrom(""), "bindHost": env("URNET_BIND_HOST", "0.0.0.0"), "maxCountries": maxSubscriptionCountries, "maxNodes": maxSubscriptionNodes, "probeBusy": probeBusy, "clashPath": "/sub/" + subToken() + ".yaml", "qxPath": "/sub/" + subToken() + ".conf"})
+	json.NewEncoder(w).Encode(map[string]any{"nodes": states, "accounts": accountViews(c, nodes), "nodeHost": nodeHostFrom(""), "bindHost": env("URNET_BIND_HOST", "0.0.0.0"), "maxCountries": maxSubscriptionCountries, "maxNodes": maxSubscriptionNodes, "probeBusy": probeBusy, "clashPath": "/sub/" + subToken() + ".yaml", "qxPath": "/sub/" + subToken() + ".conf"})
 }
