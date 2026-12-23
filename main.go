@@ -2001,7 +2001,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
       设置
     </div>
     <div class="sidefoot">
-      <div class="refchip" id="refchip" title="点击复制推荐码">推荐码 5CAI7C</div>
+      <div class="refchip" id="refchip" title="点击复制推荐码">推荐码 N60F3M</div>
       <div class="muted" id="ver" style="text-align:center;font-size:11px">—</div>
       <button class="btn" id="logout">退出登录</button>
     </div>
@@ -2015,7 +2015,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
     <section class="view on" id="view-dash">
       <div class="card guide" id="guide" style="margin-bottom:14px">
         <div class="steps">
-          <div class="st"><span class="n">1</span><span>打开 <a href="https://ur.io/" target="_blank" rel="noopener">ur.io</a> 登录（用 Google 账号），点右上角头像 → ACCOUNT TOOLS → <b>Copy Auth Code</b>；还没账号先注册，推荐码 <code>5CAI7C</code>（双方有奖励）</span></div>
+          <div class="st"><span class="n">1</span><span>打开 <a href="https://ur.io/" target="_blank" rel="noopener">ur.io</a> 登录（用 Google 账号），点右上角头像 → ACCOUNT TOOLS → <b>Copy Auth Code</b>；还没账号先注册，推荐码 <code>N60F3M</code>（双方有奖励）</span></div>
           <div class="st"><span class="n">2</span><span>在「账号」页选择默认账号 → 更新凭据，60 秒内粘贴授权码并提交<span class="muted">（码只能用一次）</span></span></div>
           <div class="st"><span class="n">3</span><span>装 <a href="https://apps.apple.com/us/app/shadowrocket/id932747118" target="_blank" rel="noopener">Shadowrocket</a> <span class="muted">（付费，需美区账号）</span>，扫节点二维码导入，分流规则在客户端里配</span></div>
         </div>
@@ -2746,9 +2746,9 @@ on('stop','click',async function(){ await fetch('/api/stop',{method:'POST'}); po
 on('start','click',async function(){ await fetch('/api/start',{method:'POST'}); poll(); });
 on('logout','click',async function(){ try{ await fetch('/api/logout',{method:'POST'}); }catch(e){} location.href='/login'; });
 on('refchip','click',function(){
-  var b=this; if(navigator.clipboard) navigator.clipboard.writeText('5CAI7C');
-  b.textContent='已复制 5CAI7C';
-  setTimeout(function(){b.textContent='推荐码 5CAI7C'},1400);
+  var b=this; if(navigator.clipboard) navigator.clipboard.writeText('N60F3M');
+  b.textContent='已复制 N60F3M';
+  setTimeout(function(){b.textContent='推荐码 N60F3M'},1400);
 });
 on('guide-x','click',function(){ $('guide').style.display='none'; try{localStorage.setItem('urnetdGuide','0')}catch(e){} });
 on('savehost','click',async function(){

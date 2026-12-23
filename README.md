@@ -217,7 +217,7 @@ CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -o urnetd .
 
 ![授权码位置](help/authcode.png)
 
-1. 浏览器打开 <https://ur.io/> 登录（Google 账号即可）；还没账号先注册，注册时填推荐码 `5CAI7C`（双方有奖励）
+1. 浏览器打开 <https://ur.io/> 登录（Google 账号即可）；还没账号先注册，注册时填推荐码 `N60F3M`（双方有奖励）
 2. 点右上角头像，展开账户面板
 3. 拉到 **ACCOUNT TOOLS**，点 **Copy Auth Code**（码 1 分钟内有效、只能用一次）
 4. 回面板「账号」页选择登录、更新凭据或添加账号，粘贴授权码并在 60 秒内提交
